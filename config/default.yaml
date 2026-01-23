@@ -1,0 +1,60 @@
+# Chess Vision Default Configuration
+
+model:
+  name: "ChessVisionNet"
+  input_channels: 12  # 6 piece types x 2 colors
+  hidden_channels: [64, 128, 256, 512]
+  num_attention_heads: 8
+  dropout: 0.1
+  use_batch_norm: true
+  activation: "relu"
+
+training:
+  batch_size: 256
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  epochs: 100
+  early_stopping_patience: 10
+  gradient_clip_norm: 1.0
+  scheduler:
+    type: "cosine"
+    warmup_epochs: 5
+    min_lr: 0.00001
+
+data:
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  num_workers: 4
+  pin_memory: true
+  shuffle: true
+  max_games: null  # null for unlimited
+  min_elo: 2000
+  time_controls: ["classical", "rapid"]
+
+visualization:
+  heatmap:
+    colormap: "RdYlGn"
+    alpha: 0.7
+    interpolation: "bilinear"
+  attention:
+    num_layers_to_show: 4
+    head_aggregation: "mean"  # mean, max, or individual
+
+evaluation:
+  tactical_weight: 0.4
+  positional_weight: 0.35
+  endgame_weight: 0.25
+  confidence_threshold: 0.5
+
+logging:
+  level: "INFO"
+  save_dir: "logs"
+  tensorboard: true
+  wandb: false
+  log_interval: 100
+
+checkpoints:
+  save_dir: "checkpoints"
+  save_best_only: true
+  save_interval: 5  # epochs
