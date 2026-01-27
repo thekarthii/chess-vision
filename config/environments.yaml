@@ -1,0 +1,74 @@
+# Environment-specific configurations for Chess Vision
+
+default: &default
+  debug: false
+  log_level: INFO
+  device: auto  # auto, cpu, cuda, mps
+  num_workers: 4
+  pin_memory: true
+
+development:
+  <<: *default
+  debug: true
+  log_level: DEBUG
+  num_workers: 2
+  data:
+    cache_enabled: true
+    cache_dir: .cache/dev
+  training:
+    checkpoint_frequency: 100
+    validation_frequency: 50
+    max_epochs: 5
+  visualization:
+    save_plots: true
+    show_plots: true
+    output_dir: outputs/dev
+
+testing:
+  <<: *default
+  debug: true
+  log_level: DEBUG
+  num_workers: 0
+  pin_memory: false
+  data:
+    cache_enabled: false
+    sample_size: 1000
+  training:
+    max_epochs: 1
+    batch_size: 8
+  visualization:
+    save_plots: false
+    show_plots: false
+
+production:
+  <<: *default
+  debug: false
+  log_level: WARNING
+  num_workers: 8
+  data:
+    cache_enabled: true
+    cache_dir: .cache/prod
+    prefetch_factor: 4
+  training:
+    checkpoint_frequency: 1000
+    validation_frequency: 500
+    use_amp: true  # Automatic mixed precision
+    gradient_checkpointing: true
+  visualization:
+    save_plots: true
+    show_plots: false
+    output_dir: outputs/prod
+    format: png
+    dpi: 150
+
+benchmark:
+  <<: *default
+  debug: false
+  log_level: INFO
+  num_workers: 0
+  data:
+    cache_enabled: false
+  profiling:
+    enabled: true
+    trace_memory: true
+    output_dir: outputs/benchmark
