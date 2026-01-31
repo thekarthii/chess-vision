@@ -1,0 +1,87 @@
+# Chess Vision Training Hyperparameters
+
+training:
+  # Basic training settings
+  epochs: 100
+  batch_size: 256
+  gradient_accumulation_steps: 4
+  mixed_precision: true
+  
+  # Optimizer configuration
+  optimizer:
+    type: "adamw"  # Options: adam, adamw, sgd, lamb
+    learning_rate: 0.001
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    amsgrad: false
+
+  # Learning rate scheduler
+  scheduler:
+    type: "cosine_warmup"  # Options: step, cosine, cosine_warmup, plateau, cyclic
+    warmup_epochs: 5
+    warmup_start_lr: 1.0e-6
+    min_lr: 1.0e-6
+    # For step scheduler
+    step_size: 30
+    gamma: 0.1
+    # For plateau scheduler
+    patience: 10
+    factor: 0.5
+    # For cyclic scheduler
+    cycle_length: 10
+    cycle_mult: 1.5
+
+  # Loss function weights
+  loss:
+    policy_weight: 1.0
+    value_weight: 0.5
+    tactical_weight: 0.3
+    positional_weight: 0.2
+    endgame_weight: 0.1
+    label_smoothing: 0.1
+
+  # Regularization
+  regularization:
+    dropout: 0.1
+    attention_dropout: 0.1
+    l2_penalty: 0.0001
+    gradient_clip_norm: 1.0
+    gradient_clip_value: null
+
+  # Early stopping
+  early_stopping:
+    enabled: true
+    patience: 15
+    min_delta: 0.0001
+    monitor: "val_loss"
+    mode: "min"
+
+  # Checkpointing
+  checkpointing:
+    save_every_n_epochs: 5
+    save_best_only: true
+    keep_last_n: 3
+    monitor: "val_accuracy"
+    mode: "max"
+
+# Data augmentation
+augmentation:
+  enabled: true
+  horizontal_flip: true  # Mirror board
+  color_swap: true  # Swap piece colors
+  rotation: false  # Chess boards shouldn't be rotated
+  random_move_noise: 0.05  # Small probability of random legal move
+
+# Validation settings
+validation:
+  split_ratio: 0.1
+  eval_every_n_steps: 1000
+  num_eval_samples: 10000
+
+# Hardware settings
+hardware:
+  num_workers: 8
+  pin_memory: true
+  prefetch_factor: 2
+  persistent_workers: true

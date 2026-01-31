@@ -1,0 +1,66 @@
+# Chess Vision Model Architecture Configuration
+
+model:
+  name: "ChessVisionNet"
+  version: "1.0.0"
+  
+  # Input configuration
+  input:
+    board_size: 8
+    num_channels: 12  # 6 piece types x 2 colors
+    include_meta_features: true
+    meta_feature_dim: 8  # castling rights, en passant, move count, etc.
+
+  # Convolutional backbone
+  backbone:
+    type: "residual"  # Options: simple, residual, attention
+    num_residual_blocks: 10
+    initial_channels: 64
+    channel_growth: [64, 128, 256, 256]
+    kernel_sizes: [3, 3, 3, 3]
+    use_batch_norm: true
+    activation: "relu"  # Options: relu, gelu, swish
+    dropout_rate: 0.1
+
+  # Attention mechanism
+  attention:
+    enabled: true
+    num_heads: 8
+    head_dim: 64
+    attention_dropout: 0.1
+    use_relative_positions: true
+    max_relative_distance: 7
+
+  # Policy head (move prediction)
+  policy_head:
+    hidden_dims: [512, 256]
+    output_dim: 4096  # 64 * 64 possible from-to moves
+    temperature: 1.0
+    use_softmax: true
+
+  # Value head (position evaluation)
+  value_head:
+    hidden_dims: [256, 128]
+    output_dim: 1
+    activation: "tanh"  # Output range [-1, 1]
+
+  # Multi-head evaluation
+  evaluation_heads:
+    tactical:
+      enabled: true
+      hidden_dim: 128
+      output_categories: ["fork", "pin", "skewer", "discovery", "mate_threat"]
+    positional:
+      enabled: true
+      hidden_dim: 128
+      output_categories: ["center_control", "king_safety", "pawn_structure", "piece_activity"]
+    endgame:
+      enabled: true
+      hidden_dim: 64
+      output_categories: ["pawn_endgame", "rook_endgame", "minor_piece", "queen_endgame"]
+
+# Weight initialization
+initialization:
+  method: "kaiming_normal"  # Options: xavier_uniform, xavier_normal, kaiming_uniform, kaiming_normal
+  gain: 1.0
+  bias_init: 0.0
