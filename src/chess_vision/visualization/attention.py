@@ -1,18 +1,28 @@
-"""Attention mechanism visualization for chess model."""
+"""Attention mechanism visualization for chess model analysis."""
 
 import torch
-import torch.nn.functional as F
 import numpy as np
-from typing import List, Optional, Tuple, Dict, Any
+from typing import Dict, List, Optional, Tuple, Any
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from dataclasses import dataclass
+
+
+@dataclass
+class AttentionHead:
+    """Represents a single attention head's weights."""
+    name: str
+    weights: np.ndarray
+    layer_index: int
+    head_index: int
 
 
 class AttentionVisualizer:
     """Visualizes attention patterns from the chess neural network."""
     
-    def __init__(self, board_size: int = 8):
+    def __init__(self, board_size: int = 8, figure_size: Tuple[int, int] = (10, 10)):
         self.board_size = board_size
+        self.figure_size = figure_size
         self.square_names = self._generate_square_names()
         
     def _generate_square_names(self) -> List[str]:
@@ -25,270 +35,257 @@ class AttentionVisualizer:
         self,
         model: torch.nn.Module,
         board_tensor: torch.Tensor,
-        layer_name: Optional[str] = None
-    ) -> Dict[str, torch.Tensor]:
-        """Extract attention weights from model forward pass.
-        
-        Args:
-            model: The chess neural network model
-            board_tensor: Input board state tensor
-            layer_name: Specific layer to extract (None for all)
-            
-        Returns:
-            Dictionary mapping layer names to attention tensors
-        """
-        attention_maps = {}
+        layer_names: Optional[List[str]] = None
+    ) -> Dict[str, AttentionHead]:
+        """Extract attention weights from model forward pass."""
+        attention_weights = {}
         hooks = []
         
-        def create_hook(name: str):
+        def create_hook(name: str, layer_idx: int):
             def hook(module, input, output):
                 if isinstance(output, tuple):
-                    # Handle attention modules that return (output, weights)
-                    if len(output) >= 2 and output[1] is not None:
-                        attention_maps[name] = output[1].detach()
-                elif hasattr(module, 'attention_weights'):
-                    attention_maps[name] = module.attention_weights.detach()
+                    # Handle multi-output attention layers
+                    attn_output = output[1] if len(output) > 1 else output[0]
+                else:
+                    attn_output = output
+                
+                if hasattr(module, 'attention_weights'):
+                    weights = module.attention_weights
+                elif isinstance(attn_output, torch.Tensor):
+                    weights = attn_output
+                else:
+                    return
+                
+                # Ensure weights are properly shaped for 8x8 board
+                weights_np = weights.detach().cpu().numpy()
+                
+                # Handle different tensor shapes
+                if weights_np.ndim == 4:  # (batch, heads, seq, seq)
+                    batch_size, num_heads, seq_len, _ = weights_np.shape
+                    for h in range(num_heads):
+                        head_weights = weights_np[0, h]  # Take first batch
+                        # Reshape if sequence length doesn't match 64
+                        if seq_len != 64:
+                            head_weights = self._reshape_attention_to_board(head_weights, seq_len)
+                        attention_weights[f"{name}_head_{h}"] = AttentionHead(
+                            name=f"{name}_head_{h}",
+                            weights=head_weights,
+                            layer_index=layer_idx,
+                            head_index=h
+                        )
+                elif weights_np.ndim == 3:  # (batch, seq, seq)
+                    head_weights = weights_np[0]
+                    if head_weights.shape[0] != 64:
+                        head_weights = self._reshape_attention_to_board(head_weights, head_weights.shape[0])
+                    attention_weights[f"{name}_head_0"] = AttentionHead(
+                        name=f"{name}_head_0",
+                        weights=head_weights,
+                        layer_index=layer_idx,
+                        head_index=0
+                    )
+                elif weights_np.ndim == 2:  # (seq, seq)
+                    if weights_np.shape[0] != 64:
+                        weights_np = self._reshape_attention_to_board(weights_np, weights_np.shape[0])
+                    attention_weights[f"{name}_head_0"] = AttentionHead(
+                        name=f"{name}_head_0",
+                        weights=weights_np,
+                        layer_index=layer_idx,
+                        head_index=0
+                    )
             return hook
         
+        # Register hooks on attention layers
+        layer_idx = 0
         for name, module in model.named_modules():
-            if layer_name is None or layer_name in name:
-                if 'attention' in name.lower() or 'attn' in name.lower():
-                    handle = module.register_forward_hook(create_hook(name))
-                    hooks.append(handle)
+            if layer_names and name not in layer_names:
+                continue
+            if 'attention' in name.lower() or 'attn' in name.lower():
+                hook = module.register_forward_hook(create_hook(name, layer_idx))
+                hooks.append(hook)
+                layer_idx += 1
         
+        # Forward pass
+        model.eval()
         with torch.no_grad():
-            model(board_tensor)
+            _ = model(board_tensor)
         
-        for handle in hooks:
-            handle.remove()
-            
-        return attention_maps
+        # Clean up hooks
+        for hook in hooks:
+            hook.remove()
+        
+        return attention_weights
     
-    def reshape_attention_to_board(
+    def _reshape_attention_to_board(
         self,
-        attention: torch.Tensor,
-        head_idx: Optional[int] = None
+        weights: np.ndarray,
+        original_seq_len: int
     ) -> np.ndarray:
-        """Reshape attention tensor to 8x8 board format.
+        """Reshape attention weights to match 8x8 board dimensions."""
+        target_size = 64
         
-        Args:
-            attention: Attention tensor of various shapes
-            head_idx: Specific attention head to extract (None for average)
-            
-        Returns:
-            8x8 numpy array of attention weights
-        """
-        # Ensure we're working with numpy
-        if isinstance(attention, torch.Tensor):
-            attention = attention.cpu().numpy()
+        if original_seq_len == target_size:
+            return weights
         
-        # Remove batch dimension if present
-        while attention.ndim > 3 and attention.shape[0] == 1:
-            attention = attention.squeeze(0)
-        
-        # Handle different attention shapes
-        # Shape: (num_heads, seq_len, seq_len) or (seq_len, seq_len)
-        if attention.ndim == 3:
-            num_heads = attention.shape[0]
-            if head_idx is not None:
-                if head_idx >= num_heads:
-                    raise ValueError(f"head_idx {head_idx} >= num_heads {num_heads}")
-                attention = attention[head_idx]
-            else:
-                # Average across all heads
-                attention = attention.mean(axis=0)
-        
-        # Now attention should be 2D: (seq_len, seq_len)
-        if attention.ndim == 2:
-            seq_len = attention.shape[0]
-            # Sum attention received by each position
-            attention_per_square = attention.sum(axis=0)
-            
-            # Handle different sequence lengths
-            if seq_len == 64:
-                # Direct 64-square representation
-                board_attention = attention_per_square.reshape(8, 8)
-            elif seq_len > 64:
-                # Truncate to 64 squares
-                board_attention = attention_per_square[:64].reshape(8, 8)
-            else:
-                # Pad to 64 squares
-                padded = np.zeros(64)
-                padded[:seq_len] = attention_per_square
-                board_attention = padded.reshape(8, 8)
-        elif attention.ndim == 1:
-            # Already 1D attention per position
-            if len(attention) >= 64:
-                board_attention = attention[:64].reshape(8, 8)
-            else:
-                padded = np.zeros(64)
-                padded[:len(attention)] = attention
-                board_attention = padded.reshape(8, 8)
+        # Handle case where we need to interpolate
+        if original_seq_len < target_size:
+            # Upsample using bilinear interpolation
+            from scipy import ndimage
+            scale_factor = target_size / original_seq_len
+            reshaped = ndimage.zoom(weights, (scale_factor, scale_factor), order=1)
+            # Ensure exact size
+            reshaped = reshaped[:target_size, :target_size]
         else:
-            raise ValueError(f"Unexpected attention shape: {attention.shape}")
+            # Downsample by averaging
+            factor = original_seq_len // target_size
+            if factor * target_size == original_seq_len:
+                reshaped = weights.reshape(target_size, factor, target_size, factor).mean(axis=(1, 3))
+            else:
+                # Use interpolation for non-divisible sizes
+                from scipy import ndimage
+                scale_factor = target_size / original_seq_len
+                reshaped = ndimage.zoom(weights, (scale_factor, scale_factor), order=1)
+                reshaped = reshaped[:target_size, :target_size]
         
-        return board_attention
+        return reshaped
     
-    def visualize_attention(
+    def visualize_attention_map(
         self,
-        attention: np.ndarray,
-        title: str = "Attention Map",
+        attention_head: AttentionHead,
+        source_square: Optional[str] = None,
         ax: Optional[plt.Axes] = None,
-        cmap: str = 'Reds',
-        show_coordinates: bool = True,
-        piece_positions: Optional[Dict[str, str]] = None
+        cmap: str = 'Blues',
+        show_labels: bool = True
     ) -> plt.Figure:
-        """Visualize attention weights on a chess board.
-        
-        Args:
-            attention: 8x8 array of attention weights
-            title: Plot title
-            ax: Matplotlib axes (creates new figure if None)
-            cmap: Colormap for attention visualization
-            show_coordinates: Whether to show file/rank labels
-            piece_positions: Optional dict mapping squares to piece symbols
-            
-        Returns:
-            Matplotlib figure
-        """
+        """Visualize attention weights as a heatmap on the chess board."""
         if ax is None:
-            fig, ax = plt.subplots(figsize=(10, 10))
+            fig, ax = plt.subplots(figsize=self.figure_size)
         else:
             fig = ax.figure
         
-        # Normalize attention for visualization
-        if attention.max() > attention.min():
-            attention_norm = (attention - attention.min()) / (attention.max() - attention.min())
+        weights = attention_head.weights
+        
+        # Ensure weights are 64x64
+        if weights.shape != (64, 64):
+            weights = self._reshape_attention_to_board(weights, weights.shape[0])
+        
+        if source_square:
+            # Show attention from a specific square
+            square_idx = self.square_names.index(source_square)
+            attention_from_square = weights[square_idx].reshape(8, 8)
+            im = ax.imshow(attention_from_square, cmap=cmap, aspect='equal')
+            ax.set_title(f"Attention from {source_square} - {attention_head.name}")
         else:
-            attention_norm = np.zeros_like(attention)
+            # Show aggregated attention (mean across all source squares)
+            aggregated = weights.mean(axis=0).reshape(8, 8)
+            im = ax.imshow(aggregated, cmap=cmap, aspect='equal')
+            ax.set_title(f"Aggregated Attention - {attention_head.name}")
         
-        # Draw the board
-        for rank in range(8):
-            for file in range(8):
-                # Base square color
-                is_light = (rank + file) % 2 == 0
-                base_color = [0.94, 0.85, 0.71] if is_light else [0.71, 0.53, 0.39]
-                
-                # Blend with attention color
-                attention_val = attention_norm[rank, file]
-                cmap_obj = plt.cm.get_cmap(cmap)
-                attention_color = cmap_obj(attention_val)[:3]
-                
-                blended = [
-                    base_color[i] * (1 - attention_val * 0.7) + attention_color[i] * attention_val * 0.7
-                    for i in range(3)
-                ]
-                
-                square = patches.Rectangle(
-                    (file, rank), 1, 1,
-                    facecolor=blended,
-                    edgecolor='black',
-                    linewidth=0.5
-                )
-                ax.add_patch(square)
-                
-                # Add piece symbols if provided
-                if piece_positions:
-                    square_name = f"{chr(ord('a') + file)}{rank + 1}"
-                    if square_name in piece_positions:
-                        ax.text(
-                            file + 0.5, rank + 0.5,
-                            piece_positions[square_name],
-                            ha='center', va='center',
-                            fontsize=24, fontweight='bold'
-                        )
-        
-        ax.set_xlim(0, 8)
-        ax.set_ylim(0, 8)
-        ax.set_aspect('equal')
-        ax.set_title(title, fontsize=14, fontweight='bold')
-        
-        if show_coordinates:
-            ax.set_xticks([i + 0.5 for i in range(8)])
+        if show_labels:
+            ax.set_xticks(range(8))
+            ax.set_yticks(range(8))
             ax.set_xticklabels(list('abcdefgh'))
-            ax.set_yticks([i + 0.5 for i in range(8)])
-            ax.set_yticklabels([str(i) for i in range(1, 9)])
-        else:
-            ax.set_xticks([])
-            ax.set_yticks([])
+            ax.set_yticklabels(list('12345678'))
+        
+        plt.colorbar(im, ax=ax, shrink=0.8)
         
         return fig
     
     def visualize_multi_head_attention(
         self,
-        attention: torch.Tensor,
-        num_cols: int = 4,
-        title: str = "Multi-Head Attention"
+        attention_heads: List[AttentionHead],
+        source_square: Optional[str] = None,
+        cols: int = 4
     ) -> plt.Figure:
-        """Visualize all attention heads in a grid.
+        """Visualize multiple attention heads in a grid."""
+        n_heads = len(attention_heads)
+        rows = (n_heads + cols - 1) // cols
         
-        Args:
-            attention: Attention tensor with shape (num_heads, seq_len, seq_len)
-            num_cols: Number of columns in the grid
-            title: Overall figure title
-            
-        Returns:
-            Matplotlib figure
-        """
-        if isinstance(attention, torch.Tensor):
-            attention = attention.cpu().numpy()
+        fig, axes = plt.subplots(rows, cols, figsize=(4 * cols, 4 * rows))
+        axes = np.array(axes).flatten() if n_heads > 1 else [axes]
         
-        # Handle batch dimension
-        while attention.ndim > 3 and attention.shape[0] == 1:
-            attention = attention.squeeze(0)
-        
-        if attention.ndim != 3:
-            raise ValueError(f"Expected 3D attention tensor, got shape {attention.shape}")
-        
-        num_heads = attention.shape[0]
-        num_rows = (num_heads + num_cols - 1) // num_cols
-        
-        fig, axes = plt.subplots(num_rows, num_cols, figsize=(4 * num_cols, 4 * num_rows))
-        axes = np.atleast_2d(axes)
-        
-        for head_idx in range(num_heads):
-            row = head_idx // num_cols
-            col = head_idx % num_cols
-            ax = axes[row, col]
-            
-            board_attention = self.reshape_attention_to_board(attention, head_idx=head_idx)
-            self.visualize_attention(
-                board_attention,
-                title=f"Head {head_idx + 1}",
-                ax=ax,
-                show_coordinates=False
+        for idx, head in enumerate(attention_heads):
+            self.visualize_attention_map(
+                head,
+                source_square=source_square,
+                ax=axes[idx],
+                show_labels=False
             )
         
         # Hide unused subplots
-        for idx in range(num_heads, num_rows * num_cols):
-            row = idx // num_cols
-            col = idx % num_cols
-            axes[row, col].axis('off')
+        for idx in range(n_heads, len(axes)):
+            axes[idx].set_visible(False)
         
-        fig.suptitle(title, fontsize=16, fontweight='bold')
         plt.tight_layout()
         return fig
     
-    def get_top_attended_squares(
+    def create_attention_flow(
         self,
-        attention: np.ndarray,
-        top_k: int = 5
-    ) -> List[Tuple[str, float]]:
-        """Get the top-k most attended squares.
+        attention_head: AttentionHead,
+        threshold: float = 0.1,
+        top_k: int = 10
+    ) -> Dict[str, List[Tuple[str, float]]]:
+        """Create a flow graph showing strongest attention connections."""
+        weights = attention_head.weights
         
-        Args:
-            attention: 8x8 attention array
-            top_k: Number of top squares to return
+        # Ensure proper shape
+        if weights.shape != (64, 64):
+            weights = self._reshape_attention_to_board(weights, weights.shape[0])
+        
+        flow = {}
+        
+        for src_idx, src_square in enumerate(self.square_names):
+            connections = []
+            for tgt_idx, tgt_square in enumerate(self.square_names):
+                weight = weights[src_idx, tgt_idx]
+                if weight > threshold:
+                    connections.append((tgt_square, float(weight)))
             
-        Returns:
-            List of (square_name, attention_value) tuples
-        """
-        flat_attention = attention.flatten()
-        top_indices = np.argsort(flat_attention)[-top_k:][::-1]
+            # Sort by weight and keep top_k
+            connections.sort(key=lambda x: x[1], reverse=True)
+            flow[src_square] = connections[:top_k]
         
-        results = []
-        for idx in top_indices:
-            square_name = self.square_names[idx]
-            results.append((square_name, float(flat_attention[idx])))
+        return flow
+    
+    def highlight_piece_attention(
+        self,
+        attention_head: AttentionHead,
+        piece_squares: List[str],
+        ax: Optional[plt.Axes] = None
+    ) -> plt.Figure:
+        """Highlight attention patterns for specific pieces."""
+        if ax is None:
+            fig, ax = plt.subplots(figsize=self.figure_size)
+        else:
+            fig = ax.figure
         
-        return results
+        weights = attention_head.weights
+        
+        # Ensure proper shape
+        if weights.shape != (64, 64):
+            weights = self._reshape_attention_to_board(weights, weights.shape[0])
+        
+        # Aggregate attention from piece squares
+        piece_indices = [self.square_names.index(sq) for sq in piece_squares]
+        aggregated = weights[piece_indices].mean(axis=0).reshape(8, 8)
+        
+        im = ax.imshow(aggregated, cmap='Reds', aspect='equal')
+        
+        # Highlight piece positions
+        for square in piece_squares:
+            idx = self.square_names.index(square)
+            row, col = idx // 8, idx % 8
+            rect = patches.Rectangle(
+                (col - 0.5, row - 0.5), 1, 1,
+                linewidth=3, edgecolor='blue', facecolor='none'
+            )
+            ax.add_patch(rect)
+        
+        ax.set_xticks(range(8))
+        ax.set_yticks(range(8))
+        ax.set_xticklabels(list('abcdefgh'))
+        ax.set_yticklabels(list('12345678'))
+        ax.set_title(f"Attention from pieces: {', '.join(piece_squares)}")
+        
+        plt.colorbar(im, ax=ax, shrink=0.8)
+        
+        return fig
