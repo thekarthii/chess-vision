@@ -1,213 +1,323 @@
-"""Heatmap generation for chess board analysis.
+"""Heatmap generation for chess board visualization."""
 
-Generates visual representations of piece influence zones,
-attack vectors, and positional strength across the board.
-"""
-
-import torch
 import numpy as np
-from typing import Optional, Tuple, Dict, Any
-from enum import Enum
-
-
-class HeatmapType(Enum):
-    """Types of heatmaps that can be generated."""
-    INFLUENCE = "influence"  # Piece influence zones
-    ATTACK = "attack"  # Attack vectors
-    DEFENSE = "defense"  # Defensive coverage
-    MOBILITY = "mobility"  # Piece mobility
-    PRESSURE = "pressure"  # Combined pressure map
-    MOVE_PROBABILITY = "move_probability"  # Model's move predictions
+import torch
+from typing import Optional, Tuple, Union
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+from matplotlib.figure import Figure
 
 
 class HeatmapGenerator:
-    """Generates heatmaps for chess position analysis.
+    """Generates heatmaps for chess board visualization."""
     
-    Creates visual representations of various board metrics
-    including piece influence, attack patterns, and model predictions.
-    """
-    
-    def __init__(self, board_size: int = 8, device: Optional[str] = None):
-        """Initialize the heatmap generator.
-        
-        Args:
-            board_size: Size of the chess board (default 8x8)
-            device: Torch device for computations
-        """
-        self.board_size = board_size
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        
-        # Color maps for different heatmap types
-        self._colormaps = {
-            HeatmapType.INFLUENCE: "viridis",
-            HeatmapType.ATTACK: "Reds",
-            HeatmapType.DEFENSE: "Blues",
-            HeatmapType.MOBILITY: "Greens",
-            HeatmapType.PRESSURE: "coolwarm",
-            HeatmapType.MOVE_PROBABILITY: "plasma",
-        }
+    def __init__(
+        self,
+        colormap: str = "RdYlGn",
+        alpha: float = 0.7,
+        interpolation: str = "bilinear",
+        normalize_method: str = "minmax"
+    ):
+        self.colormap = colormap
+        self.alpha = alpha
+        self.interpolation = interpolation
+        self.normalize_method = normalize_method
+        self._cmap = plt.get_cmap(colormap)
     
     def generate(
         self,
-        model_output: torch.Tensor,
-        heatmap_type: HeatmapType = HeatmapType.MOVE_PROBABILITY,
-        normalize: bool = True
+        values: Union[np.ndarray, torch.Tensor],
+        normalize: bool = True,
+        clip_percentile: Optional[float] = None
     ) -> np.ndarray:
-        """Generate a heatmap from model output.
+        """Generate heatmap from 8x8 value matrix.
         
         Args:
-            model_output: Raw output tensor from the model
-            heatmap_type: Type of heatmap to generate
-            normalize: Whether to normalize values to [0, 1]
+            values: 8x8 matrix of values
+            normalize: Whether to normalize values
+            clip_percentile: Optional percentile for outlier clipping
             
         Returns:
-            8x8 numpy array representing the heatmap
+            RGBA heatmap array of shape (8, 8, 4)
         """
-        with torch.no_grad():
-            if model_output.dim() > 2:
-                # Flatten spatial dimensions if needed
-                heatmap = model_output.view(-1, self.board_size, self.board_size)
-                heatmap = heatmap.mean(dim=0)  # Average across batch/channels
-            else:
-                heatmap = model_output.view(self.board_size, self.board_size)
-            
-            heatmap = heatmap.cpu().numpy()
+        if isinstance(values, torch.Tensor):
+            values = values.detach().cpu().numpy()
+        
+        values = np.asarray(values, dtype=np.float64)
+        
+        if values.shape != (8, 8):
+            raise ValueError(f"Expected shape (8, 8), got {values.shape}")
+        
+        # Handle edge case of all-zero or constant values
+        if np.allclose(values, values.flat[0]):
+            # Return uniform mid-range color for constant input
+            normalized = np.full_like(values, 0.5)
+        else:
+            if clip_percentile is not None:
+                lower = np.percentile(values, clip_percentile)
+                upper = np.percentile(values, 100 - clip_percentile)
+                values = np.clip(values, lower, upper)
             
             if normalize:
-                heatmap = self._normalize(heatmap)
-            
-            return heatmap
+                normalized = self._normalize(values)
+            else:
+                normalized = values
+        
+        # Apply colormap
+        heatmap = self._cmap(normalized)
+        heatmap[..., 3] = self.alpha
+        
+        return heatmap
+    
+    def _normalize(self, values: np.ndarray) -> np.ndarray:
+        """Normalize values to [0, 1] range."""
+        if self.normalize_method == "minmax":
+            v_min = np.min(values)
+            v_max = np.max(values)
+            # Fix: Handle case where min equals max
+            if np.isclose(v_min, v_max):
+                return np.full_like(values, 0.5)
+            return (values - v_min) / (v_max - v_min)
+        
+        elif self.normalize_method == "symmetric":
+            # Normalize symmetrically around zero
+            abs_max = np.max(np.abs(values))
+            if np.isclose(abs_max, 0):
+                return np.full_like(values, 0.5)
+            return (values / abs_max + 1) / 2
+        
+        elif self.normalize_method == "softmax":
+            # Apply softmax-style normalization
+            exp_values = np.exp(values - np.max(values))
+            softmax = exp_values / np.sum(exp_values)
+            # Scale to [0, 1] range
+            return self._normalize_minmax(softmax)
+        
+        else:
+            raise ValueError(f"Unknown normalization method: {self.normalize_method}")
+    
+    def _normalize_minmax(self, values: np.ndarray) -> np.ndarray:
+        """Helper for minmax normalization."""
+        v_min = np.min(values)
+        v_max = np.max(values)
+        if np.isclose(v_min, v_max):
+            return np.full_like(values, 0.5)
+        return (values - v_min) / (v_max - v_min)
     
     def generate_influence_map(
         self,
-        position_tensor: torch.Tensor,
-        piece_weights: Optional[Dict[str, float]] = None
+        piece_positions: np.ndarray,
+        attack_weights: np.ndarray,
+        defense_weights: np.ndarray
     ) -> np.ndarray:
-        """Generate a piece influence heatmap.
+        """Generate influence heatmap showing piece control.
         
         Args:
-            position_tensor: Board position as tensor (12 x 8 x 8)
-            piece_weights: Optional weights for each piece type
+            piece_positions: 8x8 binary matrix of piece locations
+            attack_weights: 8x8 matrix of attack influence
+            defense_weights: 8x8 matrix of defense influence
             
         Returns:
-            8x8 influence heatmap
+            Combined influence heatmap
         """
-        if piece_weights is None:
-            piece_weights = {
-                "pawn": 1.0,
-                "knight": 3.0,
-                "bishop": 3.0,
-                "rook": 5.0,
-                "queen": 9.0,
-                "king": 0.0,  # King doesn't project influence in same way
-            }
+        # Ensure proper dtype to avoid overflow
+        attack_weights = np.asarray(attack_weights, dtype=np.float64)
+        defense_weights = np.asarray(defense_weights, dtype=np.float64)
         
-        weights = torch.tensor(
-            [piece_weights[p] for p in ["pawn", "knight", "bishop", "rook", "queen", "king"]] * 2,
-            device=self.device
-        )
+        # Net influence: positive = attacking, negative = defending
+        net_influence = attack_weights - defense_weights
         
-        with torch.no_grad():
-            position = position_tensor.to(self.device)
-            if position.dim() == 3:
-                position = position.unsqueeze(0)
-            
-            # Weight by piece values
-            weighted = position * weights.view(1, -1, 1, 1)
-            
-            # Sum across piece channels
-            influence = weighted.sum(dim=1).squeeze()
-            
-            return self._normalize(influence.cpu().numpy())
+        # Use symmetric normalization for attack/defense balance
+        original_method = self.normalize_method
+        self.normalize_method = "symmetric"
+        heatmap = self.generate(net_influence, normalize=True)
+        self.normalize_method = original_method
+        
+        return heatmap
     
-    def generate_attack_vectors(
+    def generate_move_probability_map(
         self,
-        attack_tensor: torch.Tensor,
-        side: str = "white"
+        probabilities: np.ndarray,
+        source_square: Optional[Tuple[int, int]] = None
     ) -> np.ndarray:
-        """Generate attack vector visualization.
+        """Generate heatmap for move probabilities.
         
         Args:
-            attack_tensor: Tensor containing attack information
-            side: Which side's attacks to visualize
+            probabilities: 8x8 matrix of move probabilities
+            source_square: Optional (row, col) of the moving piece
             
         Returns:
-            8x8 attack heatmap
+            Probability heatmap
         """
-        with torch.no_grad():
-            attacks = attack_tensor.to(self.device)
-            
-            if side == "white":
-                # First 6 channels are white pieces
-                attack_map = attacks[:6].sum(dim=0)
-            else:
-                # Last 6 channels are black pieces
-                attack_map = attacks[6:].sum(dim=0)
-            
-            return self._normalize(attack_map.cpu().numpy())
+        probabilities = np.asarray(probabilities, dtype=np.float64)
+        
+        # Ensure probabilities are valid
+        probabilities = np.clip(probabilities, 0, 1)
+        
+        # Handle case where all probabilities are zero
+        if np.sum(probabilities) < 1e-10:
+            heatmap = np.zeros((8, 8, 4))
+            heatmap[..., 3] = self.alpha * 0.1  # Very transparent
+            return heatmap
+        
+        heatmap = self.generate(probabilities, normalize=True, clip_percentile=1)
+        
+        # Highlight source square if provided
+        if source_square is not None:
+            row, col = source_square
+            if 0 <= row < 8 and 0 <= col < 8:
+                heatmap[row, col] = [0, 0, 1, 0.9]  # Blue for source
+        
+        return heatmap
     
-    def combine_heatmaps(
+    def overlay_on_board(
         self,
-        heatmaps: list,
-        weights: Optional[list] = None
+        board_image: np.ndarray,
+        heatmap: np.ndarray
     ) -> np.ndarray:
-        """Combine multiple heatmaps into a single visualization.
+        """Overlay heatmap on chess board image.
         
         Args:
-            heatmaps: List of heatmap arrays
-            weights: Optional weights for each heatmap
+            board_image: RGB board image
+            heatmap: RGBA heatmap from generate()
             
         Returns:
-            Combined 8x8 heatmap
+            Composited RGB image
         """
-        if weights is None:
-            weights = [1.0] * len(heatmaps)
+        if board_image.shape[:2] != (8, 8):
+            # Resize heatmap to match board
+            from scipy.ndimage import zoom
+            scale_y = board_image.shape[0] / 8
+            scale_x = board_image.shape[1] / 8
+            heatmap = zoom(heatmap, (scale_y, scale_x, 1), order=1)
         
-        combined = np.zeros((self.board_size, self.board_size))
-        total_weight = sum(weights)
+        # Alpha compositing
+        alpha = heatmap[..., 3:4]
+        rgb_heat = heatmap[..., :3]
         
-        for heatmap, weight in zip(heatmaps, weights):
-            combined += heatmap * weight
+        if board_image.shape[-1] == 4:
+            board_rgb = board_image[..., :3]
+        else:
+            board_rgb = board_image
         
-        combined /= total_weight
-        return self._normalize(combined)
+        # Normalize board to [0, 1] if needed
+        if board_rgb.max() > 1:
+            board_rgb = board_rgb / 255.0
+        
+        composited = (1 - alpha) * board_rgb + alpha * rgb_heat
+        composited = np.clip(composited, 0, 1)
+        
+        return (composited * 255).astype(np.uint8)
     
-    def to_rgb(
+    def create_figure(
         self,
         heatmap: np.ndarray,
-        heatmap_type: HeatmapType = HeatmapType.MOVE_PROBABILITY,
-        alpha: float = 0.7
-    ) -> np.ndarray:
-        """Convert heatmap to RGB image array.
+        title: str = "Chess Heatmap",
+        show_colorbar: bool = True,
+        square_labels: bool = True
+    ) -> Figure:
+        """Create matplotlib figure with heatmap.
         
         Args:
-            heatmap: 8x8 heatmap values
-            heatmap_type: Type for colormap selection
-            alpha: Transparency value
+            heatmap: RGBA heatmap array
+            title: Figure title
+            show_colorbar: Whether to show colorbar
+            square_labels: Whether to show square labels
             
         Returns:
-            8x8x4 RGBA array
+            Matplotlib Figure object
         """
-        try:
-            import matplotlib.pyplot as plt
-            cmap = plt.get_cmap(self._colormaps[heatmap_type])
-            rgba = cmap(heatmap)
-            rgba[..., 3] = alpha
-            return (rgba * 255).astype(np.uint8)
-        except ImportError:
-            # Fallback: simple grayscale
-            gray = (heatmap * 255).astype(np.uint8)
-            rgba = np.stack([gray, gray, gray, np.full_like(gray, int(alpha * 255))], axis=-1)
-            return rgba
+        fig, ax = plt.subplots(figsize=(8, 8))
+        
+        # Display heatmap
+        im = ax.imshow(
+            heatmap,
+            interpolation=self.interpolation,
+            origin="upper"
+        )
+        
+        if square_labels:
+            files = "abcdefgh"
+            ranks = "87654321"
+            ax.set_xticks(range(8))
+            ax.set_yticks(range(8))
+            ax.set_xticklabels(files)
+            ax.set_yticklabels(ranks)
+        
+        if show_colorbar:
+            # Create a scalar mappable for the colorbar
+            norm = mcolors.Normalize(vmin=0, vmax=1)
+            sm = plt.cm.ScalarMappable(cmap=self._cmap, norm=norm)
+            sm.set_array([])
+            fig.colorbar(sm, ax=ax, shrink=0.8)
+        
+        ax.set_title(title)
+        ax.set_aspect("equal")
+        
+        return fig
+
+
+class MultiLayerHeatmap:
+    """Manages multiple heatmap layers for complex visualizations."""
     
-    def _normalize(self, arr: np.ndarray) -> np.ndarray:
-        """Normalize array to [0, 1] range."""
-        min_val = arr.min()
-        max_val = arr.max()
-        if max_val - min_val > 1e-8:
-            return (arr - min_val) / (max_val - min_val)
-        return np.zeros_like(arr)
+    def __init__(self):
+        self.layers = {}
+        self.layer_weights = {}
     
-    def get_colormap(self, heatmap_type: HeatmapType) -> str:
-        """Get the colormap name for a heatmap type."""
-        return self._colormaps[heatmap_type]
+    def add_layer(
+        self,
+        name: str,
+        heatmap: np.ndarray,
+        weight: float = 1.0
+    ):
+        """Add a heatmap layer."""
+        self.layers[name] = heatmap
+        self.layer_weights[name] = weight
+    
+    def remove_layer(self, name: str):
+        """Remove a heatmap layer."""
+        if name in self.layers:
+            del self.layers[name]
+            del self.layer_weights[name]
+    
+    def composite(self, method: str = "weighted") -> np.ndarray:
+        """Composite all layers into single heatmap.
+        
+        Args:
+            method: Compositing method ('weighted', 'max', 'multiply')
+            
+        Returns:
+            Composited RGBA heatmap
+        """
+        if not self.layers:
+            return np.zeros((8, 8, 4))
+        
+        layer_list = list(self.layers.values())
+        weight_list = [self.layer_weights[k] for k in self.layers.keys()]
+        
+        if method == "weighted":
+            # Normalize weights
+            total_weight = sum(weight_list)
+            if total_weight < 1e-10:
+                return np.zeros((8, 8, 4))
+            normalized_weights = [w / total_weight for w in weight_list]
+            
+            result = np.zeros_like(layer_list[0], dtype=np.float64)
+            for layer, weight in zip(layer_list, normalized_weights):
+                result += layer * weight
+            
+        elif method == "max":
+            stacked = np.stack(layer_list, axis=0)
+            result = np.max(stacked, axis=0)
+            
+        elif method == "multiply":
+            result = np.ones_like(layer_list[0], dtype=np.float64)
+            for layer in layer_list:
+                result *= layer
+            # Renormalize alpha
+            result[..., 3] = np.mean([l[..., 3] for l in layer_list], axis=0)
+            
+        else:
+            raise ValueError(f"Unknown compositing method: {method}")
+        
+        return np.clip(result, 0, 1).astype(np.float32)
