@@ -4,4 +4,4 @@ A neural network chess engine that generates real-time move-prediction heatmaps 
 
 ## Updates
 
-Commit 29
+Commit 30
