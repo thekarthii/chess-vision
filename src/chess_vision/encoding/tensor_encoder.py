@@ -1,236 +1,212 @@
-"""Tensor encoding for chess board states."""
+"""Tensor encoding utilities for chess board states.
+
+This module provides functionality to convert chess positions into
+tensor representations suitable for neural network processing.
+"""
+
+from typing import Optional, Union, List
 
 import torch
-import torch.nn.functional as F
-from typing import Dict, List, Optional, Tuple, Any
-
-from .piece_encoder import (
-    PieceEncoder,
-    SquareEncoder,
-    default_piece_encoder,
-    default_square_encoder,
-    PIECE_VALUES,
-    PIECE_MOBILITY
-)
+import numpy as np
+import chess
 
 
-class ChessTensorEncoder:
-    """Encodes chess board states into tensor representations for neural network input."""
+class TensorEncoder:
+    """Encodes chess board positions into tensor format.
+    
+    The encoder converts chess.Board objects into multi-channel tensors
+    where each channel represents a specific piece type or game state feature.
+    
+    Attributes:
+        device: The torch device to place tensors on.
+        dtype: The data type for tensor values.
+        num_channels: Number of channels in the output tensor (12 piece types + extras).
+    
+    Example:
+        >>> encoder = TensorEncoder(device='cuda')
+        >>> board = chess.Board()
+        >>> tensor = encoder.encode(board)
+        >>> tensor.shape
+        torch.Size([18, 8, 8])
+    """
+    
+    # Piece type to channel index mapping
+    PIECE_CHANNELS: dict[chess.PieceType, int] = {
+        chess.PAWN: 0,
+        chess.KNIGHT: 1,
+        chess.BISHOP: 2,
+        chess.ROOK: 3,
+        chess.QUEEN: 4,
+        chess.KING: 5,
+    }
+    
+    # Total channels: 6 white pieces + 6 black pieces + 6 auxiliary
+    NUM_PIECE_CHANNELS: int = 12
+    NUM_AUXILIARY_CHANNELS: int = 6
+    TOTAL_CHANNELS: int = NUM_PIECE_CHANNELS + NUM_AUXILIARY_CHANNELS
     
     def __init__(
         self,
-        include_attack_maps: bool = True,
-        include_mobility: bool = True,
-        include_material: bool = True,
-        device: str = 'cpu'
-    ):
-        self.include_attack_maps = include_attack_maps
-        self.include_mobility = include_mobility
-        self.include_material = include_material
-        self.device = device
-        
-        self.piece_encoder = PieceEncoder()
-        self.square_encoder = SquareEncoder()
-        
-        # 12 piece planes + optional feature planes
-        self.num_piece_planes = 12
-        self.num_feature_planes = self._calculate_feature_planes()
-        self.total_planes = self.num_piece_planes + self.num_feature_planes
-    
-    def _calculate_feature_planes(self) -> int:
-        """Calculate number of additional feature planes."""
-        planes = 0
-        if self.include_attack_maps:
-            planes += 2  # White and black attack maps
-        if self.include_mobility:
-            planes += 2  # White and black mobility
-        if self.include_material:
-            planes += 1  # Material balance
-        # Additional planes for game state
-        planes += 4  # Castling rights
-        planes += 1  # Side to move
-        planes += 1  # En passant
-        return planes
-    
-    def encode_board(self, board_state: Dict[str, Any]) -> torch.Tensor:
-        """Encode a board state dictionary into a tensor.
+        device: Optional[Union[str, torch.device]] = None,
+        dtype: torch.dtype = torch.float32
+    ) -> None:
+        """Initialize the tensor encoder.
         
         Args:
-            board_state: Dictionary containing:
-                - pieces: Dict mapping squares to piece characters
-                - turn: 'white' or 'black'
-                - castling: Dict with 'K', 'Q', 'k', 'q' boolean rights
-                - en_passant: Optional en passant target square
-        
-        Returns:
-            Tensor of shape (total_planes, 8, 8)
+            device: Target device for tensors. Defaults to CPU if not specified.
+            dtype: Data type for tensor values. Defaults to float32.
         """
-        tensor = torch.zeros(self.total_planes, 8, 8, device=self.device)
+        self.device = torch.device(device or 'cpu')
+        self.dtype = dtype
+        self.num_channels = self.TOTAL_CHANNELS
+    
+    def encode(self, board: chess.Board) -> torch.Tensor:
+        """Encode a chess board into a tensor representation.
         
-        pieces = board_state.get('pieces', {})
-        turn = board_state.get('turn', 'white')
-        castling = board_state.get('castling', {'K': True, 'Q': True, 'k': True, 'q': True})
-        en_passant = board_state.get('en_passant', None)
+        Creates an 18-channel tensor where:
+        - Channels 0-5: White pieces (pawn, knight, bishop, rook, queen, king)
+        - Channels 6-11: Black pieces (pawn, knight, bishop, rook, queen, king)
+        - Channel 12: Current player (1 if white to move, 0 if black)
+        - Channel 13: Castling rights for current player
+        - Channel 14: Opponent castling rights
+        - Channel 15: En passant squares
+        - Channel 16: Halfmove clock (normalized)
+        - Channel 17: Fullmove number (normalized)
         
-        # Encode pieces on their respective planes
-        plane_idx = 0
-        for piece_char in ['P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k']:
-            for square, piece in pieces.items():
-                if piece == piece_char:
-                    row, col = self.square_encoder.square_to_coords(square)
-                    tensor[plane_idx, row, col] = 1.0
-            plane_idx += 1
+        Args:
+            board: A python-chess Board object representing the current position.
+            
+        Returns:
+            A tensor of shape (18, 8, 8) containing the encoded position.
+        """
+        tensor = torch.zeros(
+            (self.num_channels, 8, 8),
+            dtype=self.dtype,
+            device=self.device
+        )
         
-        # Encode additional features
-        if self.include_attack_maps:
-            white_attacks, black_attacks = self._compute_attack_maps(pieces)
-            tensor[plane_idx] = white_attacks
-            tensor[plane_idx + 1] = black_attacks
-            plane_idx += 2
+        # Encode pieces
+        self._encode_pieces(board, tensor)
         
-        if self.include_mobility:
-            white_mobility, black_mobility = self._compute_mobility_maps(pieces)
-            tensor[plane_idx] = white_mobility
-            tensor[plane_idx + 1] = black_mobility
-            plane_idx += 2
-        
-        if self.include_material:
-            material = self._compute_material_plane(pieces)
-            tensor[plane_idx] = material
-            plane_idx += 1
-        
-        # Castling rights (4 planes)
-        if castling.get('K', False):
-            tensor[plane_idx].fill_(1.0)
-        plane_idx += 1
-        if castling.get('Q', False):
-            tensor[plane_idx].fill_(1.0)
-        plane_idx += 1
-        if castling.get('k', False):
-            tensor[plane_idx].fill_(1.0)
-        plane_idx += 1
-        if castling.get('q', False):
-            tensor[plane_idx].fill_(1.0)
-        plane_idx += 1
-        
-        # Side to move
-        if turn == 'white':
-            tensor[plane_idx].fill_(1.0)
-        plane_idx += 1
-        
-        # En passant target
-        if en_passant:
-            row, col = self.square_encoder.square_to_coords(en_passant)
-            tensor[plane_idx, row, col] = 1.0
+        # Encode auxiliary information
+        self._encode_auxiliary(board, tensor)
         
         return tensor
     
-    def _compute_attack_maps(self, pieces: Dict[str, str]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute attack maps for both sides."""
-        white_attacks = torch.zeros(8, 8, device=self.device)
-        black_attacks = torch.zeros(8, 8, device=self.device)
+    def _encode_pieces(self, board: chess.Board, tensor: torch.Tensor) -> None:
+        """Encode piece positions into the tensor.
         
-        for square, piece in pieces.items():
-            row, col = self.square_encoder.square_to_coords(square)
-            attacks = self._get_piece_attacks(piece, row, col, pieces)
-            
-            target_map = white_attacks if piece.isupper() else black_attacks
-            for attack_row, attack_col in attacks:
-                if 0 <= attack_row < 8 and 0 <= attack_col < 8:
-                    target_map[attack_row, attack_col] += 1.0
-        
-        # Normalize
-        white_attacks = torch.clamp(white_attacks / 5.0, 0, 1)
-        black_attacks = torch.clamp(black_attacks / 5.0, 0, 1)
-        
-        return white_attacks, black_attacks
-    
-    def _compute_mobility_maps(self, pieces: Dict[str, str]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute mobility influence maps."""
-        white_mobility = torch.zeros(8, 8, device=self.device)
-        black_mobility = torch.zeros(8, 8, device=self.device)
-        
-        for square, piece in pieces.items():
-            row, col = self.square_encoder.square_to_coords(square)
-            mobility_value = PIECE_MOBILITY.get(piece, 0.0) / 27.0  # Normalize by queen mobility
-            
-            target_map = white_mobility if piece.isupper() else black_mobility
-            target_map[row, col] = mobility_value
-        
-        return white_mobility, black_mobility
-    
-    def _compute_material_plane(self, pieces: Dict[str, str]) -> torch.Tensor:
-        """Compute material balance plane."""
-        material_balance = 0.0
-        for piece in pieces.values():
-            material_balance += PIECE_VALUES.get(piece, 0.0)
-        
-        # Normalize to [-1, 1] range
-        normalized = max(-1.0, min(1.0, material_balance / 20.0))
-        
-        material_plane = torch.full((8, 8), normalized, device=self.device)
-        return material_plane
-    
-    def _get_piece_attacks(self, piece: str, row: int, col: int, pieces: Dict[str, str]) -> List[Tuple[int, int]]:
-        """Get list of squares attacked by a piece."""
-        attacks = []
-        piece_type = piece.upper()
-        
-        if piece_type == 'P':
-            direction = 1 if piece.isupper() else -1
-            attacks.extend([
-                (row + direction, col - 1),
-                (row + direction, col + 1)
-            ])
-        
-        elif piece_type == 'N':
-            knight_moves = [
-                (-2, -1), (-2, 1), (-1, -2), (-1, 2),
-                (1, -2), (1, 2), (2, -1), (2, 1)
-            ]
-            for dr, dc in knight_moves:
-                attacks.append((row + dr, col + dc))
-        
-        elif piece_type == 'K':
-            for dr in [-1, 0, 1]:
-                for dc in [-1, 0, 1]:
-                    if dr != 0 or dc != 0:
-                        attacks.append((row + dr, col + dc))
-        
-        elif piece_type in ['B', 'Q']:
-            for dr, dc in [(-1, -1), (-1, 1), (1, -1), (1, 1)]:
-                attacks.extend(self._ray_attacks(row, col, dr, dc, pieces))
-        
-        if piece_type in ['R', 'Q']:
-            for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                attacks.extend(self._ray_attacks(row, col, dr, dc, pieces))
-        
-        return [(r, c) for r, c in attacks if 0 <= r < 8 and 0 <= c < 8]
-    
-    def _ray_attacks(self, row: int, col: int, dr: int, dc: int, pieces: Dict[str, str]) -> List[Tuple[int, int]]:
-        """Get attacks along a ray direction."""
-        attacks = []
-        r, c = row + dr, col + dc
-        
-        while 0 <= r < 8 and 0 <= c < 8:
-            attacks.append((r, c))
-            square = self.square_encoder.coords_to_square(r, c)
-            if square in pieces:
-                break
-            r += dr
-            c += dc
-        
-        return attacks
-    
-    def encode_batch(self, board_states: List[Dict[str, Any]]) -> torch.Tensor:
-        """Encode a batch of board states.
-        
-        Returns:
-            Tensor of shape (batch_size, total_planes, 8, 8)
+        Args:
+            board: The chess board to encode.
+            tensor: The tensor to write piece positions into.
         """
-        tensors = [self.encode_board(state) for state in board_states]
-        return torch.stack(tensors)
+        for square in chess.SQUARES:
+            piece = board.piece_at(square)
+            if piece is not None:
+                channel = self._get_piece_channel(piece)
+                rank = square // 8
+                file = square % 8
+                tensor[channel, rank, file] = 1.0
     
-    def get_input_channels(self) -> int:
-        """Return the number of input channels for the neural network."""
-        return self.total_planes
+    def _get_piece_channel(self, piece: chess.Piece) -> int:
+        """Get the channel index for a given piece.
+        
+        Args:
+            piece: A chess piece object.
+            
+        Returns:
+            The channel index for this piece type and color.
+        """
+        base_channel = self.PIECE_CHANNELS[piece.piece_type]
+        if piece.color == chess.BLACK:
+            base_channel += 6
+        return base_channel
+    
+    def _encode_auxiliary(self, board: chess.Board, tensor: torch.Tensor) -> None:
+        """Encode auxiliary game state information.
+        
+        Args:
+            board: The chess board to encode.
+            tensor: The tensor to write auxiliary data into.
+        """
+        # Channel 12: Side to move
+        if board.turn == chess.WHITE:
+            tensor[12, :, :] = 1.0
+        
+        # Channel 13: Current player castling rights
+        self._encode_castling_rights(board, tensor, 13, board.turn)
+        
+        # Channel 14: Opponent castling rights
+        self._encode_castling_rights(board, tensor, 14, not board.turn)
+        
+        # Channel 15: En passant square
+        if board.ep_square is not None:
+            rank = board.ep_square // 8
+            file = board.ep_square % 8
+            tensor[15, rank, file] = 1.0
+        
+        # Channel 16: Halfmove clock (normalized to 0-1, max 100)
+        tensor[16, :, :] = min(board.halfmove_clock / 100.0, 1.0)
+        
+        # Channel 17: Fullmove number (normalized, max 200)
+        tensor[17, :, :] = min(board.fullmove_number / 200.0, 1.0)
+    
+    def _encode_castling_rights(
+        self,
+        board: chess.Board,
+        tensor: torch.Tensor,
+        channel: int,
+        color: chess.Color
+    ) -> None:
+        """Encode castling rights for a specific color.
+        
+        Args:
+            board: The chess board.
+            tensor: The tensor to write into.
+            channel: The channel index for castling rights.
+            color: The color to encode castling rights for.
+        """
+        if color == chess.WHITE:
+            if board.has_kingside_castling_rights(chess.WHITE):
+                tensor[channel, 0, 7] = 1.0
+            if board.has_queenside_castling_rights(chess.WHITE):
+                tensor[channel, 0, 0] = 1.0
+        else:
+            if board.has_kingside_castling_rights(chess.BLACK):
+                tensor[channel, 7, 7] = 1.0
+            if board.has_queenside_castling_rights(chess.BLACK):
+                tensor[channel, 7, 0] = 1.0
+    
+    def encode_batch(self, boards: List[chess.Board]) -> torch.Tensor:
+        """Encode multiple boards into a batched tensor.
+        
+        Args:
+            boards: A list of chess.Board objects to encode.
+            
+        Returns:
+            A tensor of shape (batch_size, 18, 8, 8).
+        """
+        tensors = [self.encode(board) for board in boards]
+        return torch.stack(tensors, dim=0)
+    
+    def decode_piece_planes(self, tensor: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Extract individual piece planes from an encoded tensor.
+        
+        Args:
+            tensor: An encoded board tensor of shape (18, 8, 8) or (B, 18, 8, 8).
+            
+        Returns:
+            A dictionary mapping piece names to their corresponding planes.
+        """
+        piece_names = ['pawn', 'knight', 'bishop', 'rook', 'queen', 'king']
+        result: dict[str, torch.Tensor] = {}
+        
+        for i, name in enumerate(piece_names):
+            if tensor.dim() == 3:
+                result[f'white_{name}'] = tensor[i]
+                result[f'black_{name}'] = tensor[i + 6]
+            else:
+                result[f'white_{name}'] = tensor[:, i]
+                result[f'black_{name}'] = tensor[:, i + 6]
+        
+        return result

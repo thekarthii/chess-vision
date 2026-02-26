@@ -1,145 +1,184 @@
-"""Piece encoding utilities for chess board representation."""
+"""Piece encoding utilities for chess representation.
 
-import torch
-from typing import Dict, Optional, Tuple
+This module provides utilities for encoding individual chess pieces
+into numerical representations for neural network processing.
+"""
 
-# Piece type mappings
-PIECE_TYPES = ['P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k']
-PIECE_TO_INDEX: Dict[str, int] = {piece: idx for idx, piece in enumerate(PIECE_TYPES)}
-INDEX_TO_PIECE: Dict[int, str] = {idx: piece for idx, piece in enumerate(PIECE_TYPES)}
+from typing import Optional, Dict, Tuple
+from enum import IntEnum
 
-# Piece values for material calculation
-PIECE_VALUES = {
-    'P': 1.0, 'N': 3.0, 'B': 3.25, 'R': 5.0, 'Q': 9.0, 'K': 0.0,
-    'p': -1.0, 'n': -3.0, 'b': -3.25, 'r': -5.0, 'q': -9.0, 'k': 0.0
-}
+import chess
 
-# Piece mobility weights (used for influence calculations)
-PIECE_MOBILITY = {
-    'P': 1.0, 'N': 8.0, 'B': 13.0, 'R': 14.0, 'Q': 27.0, 'K': 8.0,
-    'p': 1.0, 'n': 8.0, 'b': 13.0, 'r': 14.0, 'q': 27.0, 'k': 8.0
-}
+
+class PieceIndex(IntEnum):
+    """Integer indices for chess pieces.
+    
+    Provides a consistent numerical mapping for all piece types,
+    with separate indices for white and black pieces.
+    """
+    WHITE_PAWN = 0
+    WHITE_KNIGHT = 1
+    WHITE_BISHOP = 2
+    WHITE_ROOK = 3
+    WHITE_QUEEN = 4
+    WHITE_KING = 5
+    BLACK_PAWN = 6
+    BLACK_KNIGHT = 7
+    BLACK_BISHOP = 8
+    BLACK_ROOK = 9
+    BLACK_QUEEN = 10
+    BLACK_KING = 11
+    EMPTY = 12
 
 
 class PieceEncoder:
-    """Handles encoding of individual chess pieces."""
+    """Encodes chess pieces into numerical representations.
     
-    def __init__(self, num_piece_types: int = 12):
-        self.num_piece_types = num_piece_types
-        self.piece_to_index = PIECE_TO_INDEX.copy()
-        self.index_to_piece = INDEX_TO_PIECE.copy()
+    Provides bidirectional mapping between chess.Piece objects and
+    integer indices suitable for embedding layers or one-hot encoding.
     
-    def encode_piece(self, piece: str) -> int:
-        """Encode a piece character to its index."""
-        if piece not in self.piece_to_index:
-            raise ValueError(f"Unknown piece: {piece}")
-        return self.piece_to_index[piece]
+    Attributes:
+        include_empty: Whether to include an index for empty squares.
+        num_classes: Total number of piece classes (12 or 13 with empty).
     
-    def decode_piece(self, index: int) -> str:
-        """Decode a piece index to its character."""
-        if index not in self.index_to_piece:
-            raise ValueError(f"Unknown piece index: {index}")
-        return self.index_to_piece[index]
+    Example:
+        >>> encoder = PieceEncoder()
+        >>> piece = chess.Piece(chess.QUEEN, chess.WHITE)
+        >>> encoder.encode(piece)
+        4
+        >>> encoder.decode(4)
+        Piece.from_symbol('Q')
+    """
     
-    def one_hot_encode(self, piece: str) -> torch.Tensor:
-        """Create one-hot encoding for a piece."""
-        encoding = torch.zeros(self.num_piece_types)
-        if piece in self.piece_to_index:
-            encoding[self.piece_to_index[piece]] = 1.0
-        return encoding
+    # Piece values for material evaluation
+    PIECE_VALUES: Dict[chess.PieceType, float] = {
+        chess.PAWN: 1.0,
+        chess.KNIGHT: 3.0,
+        chess.BISHOP: 3.25,
+        chess.ROOK: 5.0,
+        chess.QUEEN: 9.0,
+        chess.KING: 0.0,  # King has no material value
+    }
     
-    def is_white_piece(self, piece: str) -> bool:
-        """Check if piece belongs to white."""
-        return piece.isupper()
-    
-    def is_black_piece(self, piece: str) -> bool:
-        """Check if piece belongs to black."""
-        return piece.islower()
-    
-    def get_piece_value(self, piece: str) -> float:
-        """Get the material value of a piece."""
-        return PIECE_VALUES.get(piece, 0.0)
-    
-    def get_piece_mobility(self, piece: str) -> float:
-        """Get the mobility weight of a piece type."""
-        return PIECE_MOBILITY.get(piece, 0.0)
-    
-    def get_piece_color_index(self, piece: str) -> int:
-        """Get color index (0 for white, 1 for black)."""
-        return 0 if self.is_white_piece(piece) else 1
-
-
-class SquareEncoder:
-    """Handles encoding of board squares."""
-    
-    FILES = 'abcdefgh'
-    RANKS = '12345678'
-    
-    def __init__(self):
-        self._square_to_index = {}
-        self._index_to_square = {}
+    def __init__(self, include_empty: bool = True) -> None:
+        """Initialize the piece encoder.
+        
+        Args:
+            include_empty: If True, includes an index for empty squares.
+        """
+        self.include_empty = include_empty
+        self.num_classes = 13 if include_empty else 12
+        
+        # Build encoding lookup table
+        self._encode_map: Dict[Tuple[chess.PieceType, chess.Color], int] = {}
+        self._decode_map: Dict[int, Optional[chess.Piece]] = {}
+        
         self._build_mappings()
     
-    def _build_mappings(self):
-        """Build square to index mappings."""
-        idx = 0
-        for rank in self.RANKS:
-            for file in self.FILES:
-                square = f"{file}{rank}"
-                self._square_to_index[square] = idx
-                self._index_to_square[idx] = square
-                idx += 1
+    def _build_mappings(self) -> None:
+        """Build the encoding and decoding lookup tables."""
+        piece_types = [chess.PAWN, chess.KNIGHT, chess.BISHOP,
+                       chess.ROOK, chess.QUEEN, chess.KING]
+        
+        for i, piece_type in enumerate(piece_types):
+            # White pieces: indices 0-5
+            self._encode_map[(piece_type, chess.WHITE)] = i
+            self._decode_map[i] = chess.Piece(piece_type, chess.WHITE)
+            
+            # Black pieces: indices 6-11
+            self._encode_map[(piece_type, chess.BLACK)] = i + 6
+            self._decode_map[i + 6] = chess.Piece(piece_type, chess.BLACK)
+        
+        # Empty square: index 12
+        if self.include_empty:
+            self._decode_map[12] = None
     
-    def square_to_index(self, square: str) -> int:
-        """Convert algebraic notation to index (0-63)."""
-        if square not in self._square_to_index:
-            raise ValueError(f"Invalid square: {square}")
-        return self._square_to_index[square]
+    def encode(self, piece: Optional[chess.Piece]) -> int:
+        """Encode a chess piece to an integer index.
+        
+        Args:
+            piece: A chess.Piece object, or None for empty squares.
+            
+        Returns:
+            An integer index representing the piece.
+            
+        Raises:
+            ValueError: If piece is None and include_empty is False.
+        """
+        if piece is None:
+            if not self.include_empty:
+                raise ValueError("Cannot encode empty square when include_empty=False")
+            return PieceIndex.EMPTY
+        
+        return self._encode_map[(piece.piece_type, piece.color)]
     
-    def index_to_square(self, index: int) -> str:
-        """Convert index (0-63) to algebraic notation."""
-        if index not in self._index_to_square:
-            raise ValueError(f"Invalid index: {index}")
-        return self._index_to_square[index]
+    def decode(self, index: int) -> Optional[chess.Piece]:
+        """Decode an integer index back to a chess piece.
+        
+        Args:
+            index: An integer index (0-12).
+            
+        Returns:
+            A chess.Piece object, or None for empty squares.
+            
+        Raises:
+            KeyError: If the index is out of valid range.
+        """
+        return self._decode_map[index]
     
-    def square_to_coords(self, square: str) -> Tuple[int, int]:
-        """Convert algebraic notation to (row, col) coordinates."""
-        file = square[0]
-        rank = square[1]
-        col = self.FILES.index(file)
-        row = int(rank) - 1
-        return (row, col)
+    def get_piece_value(self, piece: Optional[chess.Piece]) -> float:
+        """Get the material value of a piece.
+        
+        Args:
+            piece: A chess piece, or None for empty squares.
+            
+        Returns:
+            The material value (positive for white, negative for black).
+        """
+        if piece is None:
+            return 0.0
+        
+        value = self.PIECE_VALUES[piece.piece_type]
+        return value if piece.color == chess.WHITE else -value
     
-    def coords_to_square(self, row: int, col: int) -> str:
-        """Convert (row, col) coordinates to algebraic notation."""
-        if not (0 <= row < 8 and 0 <= col < 8):
-            raise ValueError(f"Invalid coordinates: ({row}, {col})")
-        return f"{self.FILES[col]}{row + 1}"
+    def encode_board_squares(self, board: chess.Board) -> list[int]:
+        """Encode all 64 squares of a board.
+        
+        Args:
+            board: A chess.Board object.
+            
+        Returns:
+            A list of 64 integer indices, in square order (a1, b1, ..., h8).
+        """
+        return [self.encode(board.piece_at(sq)) for sq in chess.SQUARES]
     
-    def index_to_coords(self, index: int) -> Tuple[int, int]:
-        """Convert index (0-63) to (row, col) coordinates."""
-        square = self.index_to_square(index)
-        return self.square_to_coords(square)
+    def get_piece_symbol(self, index: int) -> str:
+        """Get the FEN symbol for a piece index.
+        
+        Args:
+            index: An integer piece index.
+            
+        Returns:
+            The FEN symbol (e.g., 'K', 'q', '.') for the piece.
+        """
+        piece = self.decode(index)
+        if piece is None:
+            return '.'
+        return piece.symbol()
     
-    def coords_to_index(self, row: int, col: int) -> int:
-        """Convert (row, col) coordinates to index (0-63)."""
-        square = self.coords_to_square(row, col)
-        return self.square_to_index(square)
-    
-    def is_light_square(self, square: str) -> bool:
-        """Check if a square is light-colored."""
-        row, col = self.square_to_coords(square)
-        return (row + col) % 2 == 1
-    
-    def is_dark_square(self, square: str) -> bool:
-        """Check if a square is dark-colored."""
-        return not self.is_light_square(square)
-    
-    def get_diagonal_color(self, square: str) -> int:
-        """Get diagonal color index (0 for dark, 1 for light)."""
-        return 1 if self.is_light_square(square) else 0
-
-
-# Global instances for convenience
-default_piece_encoder = PieceEncoder()
-default_square_encoder = SquareEncoder()
+    @staticmethod
+    def from_symbol(symbol: str) -> Optional[chess.Piece]:
+        """Create a piece from its FEN symbol.
+        
+        Args:
+            symbol: A FEN piece symbol (e.g., 'K', 'q', '.').
+            
+        Returns:
+            A chess.Piece object, or None for empty/invalid symbols.
+        """
+        if symbol == '.' or symbol == ' ':
+            return None
+        try:
+            return chess.Piece.from_symbol(symbol)
+        except ValueError:
+            return None

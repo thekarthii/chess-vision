@@ -1,27 +1,32 @@
-"""Chess board encoding utilities for neural network input."""
+"""Chess position encoding utilities.
 
-from .tensor_encoder import ChessTensorEncoder
-from .piece_encoder import (
-    PieceEncoder,
-    SquareEncoder,
-    default_piece_encoder,
-    default_square_encoder,
-    PIECE_TYPES,
-    PIECE_TO_INDEX,
-    INDEX_TO_PIECE,
-    PIECE_VALUES,
-    PIECE_MOBILITY
-)
+This module provides various encoding strategies for converting chess
+positions into numerical representations suitable for neural network processing.
+
+Classes:
+    TensorEncoder: Converts board positions to multi-channel tensors.
+    PieceEncoder: Encodes individual pieces to integer indices.
+    PieceIndex: Enum defining piece index constants.
+
+Example:
+    >>> from chess_vision.encoding import TensorEncoder, PieceEncoder
+    >>> import chess
+    >>> 
+    >>> # Encode a full board position
+    >>> tensor_enc = TensorEncoder(device='cuda')
+    >>> board = chess.Board()
+    >>> tensor = tensor_enc.encode(board)
+    >>> 
+    >>> # Encode individual pieces
+    >>> piece_enc = PieceEncoder()
+    >>> idx = piece_enc.encode(chess.Piece(chess.QUEEN, chess.WHITE))
+"""
+
+from chess_vision.encoding.tensor_encoder import TensorEncoder
+from chess_vision.encoding.piece_encoder import PieceEncoder, PieceIndex
 
 __all__ = [
-    'ChessTensorEncoder',
+    'TensorEncoder',
     'PieceEncoder',
-    'SquareEncoder',
-    'default_piece_encoder',
-    'default_square_encoder',
-    'PIECE_TYPES',
-    'PIECE_TO_INDEX',
-    'INDEX_TO_PIECE',
-    'PIECE_VALUES',
-    'PIECE_MOBILITY'
+    'PieceIndex',
 ]
