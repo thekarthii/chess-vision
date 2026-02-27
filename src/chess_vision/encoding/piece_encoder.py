@@ -1,184 +1,243 @@
-"""Piece encoding utilities for chess representation.
+"""Piece encoding utilities for chess board representation."""
 
-This module provides utilities for encoding individual chess pieces
-into numerical representations for neural network processing.
-"""
-
-from typing import Optional, Dict, Tuple
-from enum import IntEnum
-
-import chess
+import torch
+import torch.nn.functional as F
+from typing import Dict, List, Optional, Tuple
 
 
-class PieceIndex(IntEnum):
-    """Integer indices for chess pieces.
-    
-    Provides a consistent numerical mapping for all piece types,
-    with separate indices for white and black pieces.
-    """
-    WHITE_PAWN = 0
-    WHITE_KNIGHT = 1
-    WHITE_BISHOP = 2
-    WHITE_ROOK = 3
-    WHITE_QUEEN = 4
-    WHITE_KING = 5
-    BLACK_PAWN = 6
-    BLACK_KNIGHT = 7
-    BLACK_BISHOP = 8
-    BLACK_ROOK = 9
-    BLACK_QUEEN = 10
-    BLACK_KING = 11
-    EMPTY = 12
+PIECE_TO_INDEX = {
+    'P': 0, 'N': 1, 'B': 2, 'R': 3, 'Q': 4, 'K': 5,
+    'p': 6, 'n': 7, 'b': 8, 'r': 9, 'q': 10, 'k': 11
+}
+
+INDEX_TO_PIECE = {v: k for k, v in PIECE_TO_INDEX.items()}
+
+NUM_PIECE_TYPES = 12
 
 
 class PieceEncoder:
-    """Encodes chess pieces into numerical representations.
+    """Encodes chess pieces into tensor representations."""
     
-    Provides bidirectional mapping between chess.Piece objects and
-    integer indices suitable for embedding layers or one-hot encoding.
+    def __init__(self, embedding_dim: int = 64):
+        """Initialize piece encoder.
+        
+        Args:
+            embedding_dim: Dimension of piece embeddings
+        """
+        self.embedding_dim = embedding_dim
+        self.num_pieces = NUM_PIECE_TYPES
+        self._embedding_matrix: Optional[torch.Tensor] = None
     
-    Attributes:
-        include_empty: Whether to include an index for empty squares.
-        num_classes: Total number of piece classes (12 or 13 with empty).
+    @property
+    def embedding_matrix(self) -> torch.Tensor:
+        """Lazy initialization of embedding matrix."""
+        if self._embedding_matrix is None:
+            self._embedding_matrix = self._create_embedding_matrix()
+        return self._embedding_matrix
     
-    Example:
-        >>> encoder = PieceEncoder()
-        >>> piece = chess.Piece(chess.QUEEN, chess.WHITE)
-        >>> encoder.encode(piece)
-        4
-        >>> encoder.decode(4)
-        Piece.from_symbol('Q')
+    def _create_embedding_matrix(self) -> torch.Tensor:
+        """Create learnable embedding matrix for pieces."""
+        matrix = torch.randn(self.num_pieces + 1, self.embedding_dim)
+        matrix[-1] = 0  # Empty square embedding
+        return matrix
+    
+    def encode_piece(self, piece: Optional[str]) -> torch.Tensor:
+        """Encode a single piece to one-hot representation.
+        
+        Args:
+            piece: Piece character or None for empty square
+            
+        Returns:
+            One-hot tensor of shape (NUM_PIECE_TYPES + 1,)
+        """
+        one_hot = torch.zeros(self.num_pieces + 1)
+        
+        if piece is None or piece == '.':
+            one_hot[-1] = 1.0
+        elif piece in PIECE_TO_INDEX:
+            one_hot[PIECE_TO_INDEX[piece]] = 1.0
+        else:
+            one_hot[-1] = 1.0
+        
+        return one_hot
+    
+    def encode_board(self, board_state: List[List[Optional[str]]]) -> torch.Tensor:
+        """Encode entire board to tensor representation.
+        
+        Args:
+            board_state: 8x8 list of piece characters
+            
+        Returns:
+            Tensor of shape (NUM_PIECE_TYPES + 1, 8, 8)
+        """
+        encoded = torch.zeros(self.num_pieces + 1, 8, 8)
+        
+        for rank in range(8):
+            for file in range(8):
+                piece = board_state[rank][file]
+                if piece is None or piece == '.':
+                    encoded[-1, rank, file] = 1.0
+                elif piece in PIECE_TO_INDEX:
+                    encoded[PIECE_TO_INDEX[piece], rank, file] = 1.0
+                else:
+                    encoded[-1, rank, file] = 1.0
+        
+        return encoded
+    
+    def encode_board_batch(
+        self, 
+        board_states: List[List[List[Optional[str]]]]
+    ) -> torch.Tensor:
+        """Encode batch of boards to tensor representation.
+        
+        Args:
+            board_states: List of 8x8 board states
+            
+        Returns:
+            Tensor of shape (batch_size, NUM_PIECE_TYPES + 1, 8, 8)
+        """
+        batch_size = len(board_states)
+        # Fixed: Properly initialize batch tensor with correct dimensions
+        encoded = torch.zeros(batch_size, self.num_pieces + 1, 8, 8)
+        
+        for batch_idx, board_state in enumerate(board_states):
+            for rank in range(8):
+                for file in range(8):
+                    piece = board_state[rank][file]
+                    if piece is None or piece == '.':
+                        encoded[batch_idx, -1, rank, file] = 1.0
+                    elif piece in PIECE_TO_INDEX:
+                        encoded[batch_idx, PIECE_TO_INDEX[piece], rank, file] = 1.0
+                    else:
+                        encoded[batch_idx, -1, rank, file] = 1.0
+        
+        return encoded
+    
+    def get_piece_embedding(self, piece: Optional[str]) -> torch.Tensor:
+        """Get embedding vector for a piece.
+        
+        Args:
+            piece: Piece character or None for empty square
+            
+        Returns:
+            Embedding tensor of shape (embedding_dim,)
+        """
+        if piece is None or piece == '.':
+            idx = self.num_pieces
+        elif piece in PIECE_TO_INDEX:
+            idx = PIECE_TO_INDEX[piece]
+        else:
+            idx = self.num_pieces
+        
+        return self.embedding_matrix[idx]
+    
+    def get_board_embeddings(self, board_state: List[List[Optional[str]]]) -> torch.Tensor:
+        """Get embeddings for entire board.
+        
+        Args:
+            board_state: 8x8 list of piece characters
+            
+        Returns:
+            Tensor of shape (8, 8, embedding_dim)
+        """
+        embeddings = torch.zeros(8, 8, self.embedding_dim)
+        
+        for rank in range(8):
+            for file in range(8):
+                piece = board_state[rank][file]
+                embeddings[rank, file] = self.get_piece_embedding(piece)
+        
+        return embeddings
+    
+    def get_board_embeddings_batch(
+        self, 
+        board_states: List[List[List[Optional[str]]]]
+    ) -> torch.Tensor:
+        """Get embeddings for batch of boards.
+        
+        Args:
+            board_states: List of 8x8 board states
+            
+        Returns:
+            Tensor of shape (batch_size, 8, 8, embedding_dim)
+        """
+        batch_size = len(board_states)
+        # Fixed: Ensure consistent batch dimension ordering
+        embeddings = torch.zeros(batch_size, 8, 8, self.embedding_dim)
+        
+        for batch_idx, board_state in enumerate(board_states):
+            embeddings[batch_idx] = self.get_board_embeddings(board_state)
+        
+        return embeddings
+    
+    def decode_one_hot(self, one_hot: torch.Tensor) -> Optional[str]:
+        """Decode one-hot tensor back to piece character.
+        
+        Args:
+            one_hot: One-hot tensor of shape (NUM_PIECE_TYPES + 1,)
+            
+        Returns:
+            Piece character or None for empty square
+        """
+        idx = torch.argmax(one_hot).item()
+        
+        if idx == self.num_pieces:
+            return None
+        
+        return INDEX_TO_PIECE.get(idx)
+    
+    def decode_board(self, encoded: torch.Tensor) -> List[List[Optional[str]]]:
+        """Decode encoded board tensor back to board state.
+        
+        Args:
+            encoded: Tensor of shape (NUM_PIECE_TYPES + 1, 8, 8) or
+                     (batch_size, NUM_PIECE_TYPES + 1, 8, 8)
+            
+        Returns:
+            8x8 list of piece characters (or list of boards if batched)
+        """
+        # Handle batch dimension
+        if encoded.dim() == 4:
+            return [self.decode_board(encoded[i]) for i in range(encoded.shape[0])]
+        
+        board = []
+        
+        for rank in range(8):
+            row = []
+            for file in range(8):
+                one_hot = encoded[:, rank, file]
+                piece = self.decode_one_hot(one_hot)
+                row.append(piece)
+            board.append(row)
+        
+        return board
+
+
+def get_piece_value(piece: Optional[str]) -> float:
+    """Get material value of a piece.
+    
+    Args:
+        piece: Piece character or None
+        
+    Returns:
+        Material value (positive for white, negative for black)
     """
-    
-    # Piece values for material evaluation
-    PIECE_VALUES: Dict[chess.PieceType, float] = {
-        chess.PAWN: 1.0,
-        chess.KNIGHT: 3.0,
-        chess.BISHOP: 3.25,
-        chess.ROOK: 5.0,
-        chess.QUEEN: 9.0,
-        chess.KING: 0.0,  # King has no material value
+    values = {
+        'P': 1.0, 'N': 3.0, 'B': 3.0, 'R': 5.0, 'Q': 9.0, 'K': 0.0,
+        'p': -1.0, 'n': -3.0, 'b': -3.0, 'r': -5.0, 'q': -9.0, 'k': 0.0
     }
-    
-    def __init__(self, include_empty: bool = True) -> None:
-        """Initialize the piece encoder.
-        
-        Args:
-            include_empty: If True, includes an index for empty squares.
-        """
-        self.include_empty = include_empty
-        self.num_classes = 13 if include_empty else 12
-        
-        # Build encoding lookup table
-        self._encode_map: Dict[Tuple[chess.PieceType, chess.Color], int] = {}
-        self._decode_map: Dict[int, Optional[chess.Piece]] = {}
-        
-        self._build_mappings()
-    
-    def _build_mappings(self) -> None:
-        """Build the encoding and decoding lookup tables."""
-        piece_types = [chess.PAWN, chess.KNIGHT, chess.BISHOP,
-                       chess.ROOK, chess.QUEEN, chess.KING]
-        
-        for i, piece_type in enumerate(piece_types):
-            # White pieces: indices 0-5
-            self._encode_map[(piece_type, chess.WHITE)] = i
-            self._decode_map[i] = chess.Piece(piece_type, chess.WHITE)
-            
-            # Black pieces: indices 6-11
-            self._encode_map[(piece_type, chess.BLACK)] = i + 6
-            self._decode_map[i + 6] = chess.Piece(piece_type, chess.BLACK)
-        
-        # Empty square: index 12
-        if self.include_empty:
-            self._decode_map[12] = None
-    
-    def encode(self, piece: Optional[chess.Piece]) -> int:
-        """Encode a chess piece to an integer index.
-        
-        Args:
-            piece: A chess.Piece object, or None for empty squares.
-            
-        Returns:
-            An integer index representing the piece.
-            
-        Raises:
-            ValueError: If piece is None and include_empty is False.
-        """
-        if piece is None:
-            if not self.include_empty:
-                raise ValueError("Cannot encode empty square when include_empty=False")
-            return PieceIndex.EMPTY
-        
-        return self._encode_map[(piece.piece_type, piece.color)]
-    
-    def decode(self, index: int) -> Optional[chess.Piece]:
-        """Decode an integer index back to a chess piece.
-        
-        Args:
-            index: An integer index (0-12).
-            
-        Returns:
-            A chess.Piece object, or None for empty squares.
-            
-        Raises:
-            KeyError: If the index is out of valid range.
-        """
-        return self._decode_map[index]
-    
-    def get_piece_value(self, piece: Optional[chess.Piece]) -> float:
-        """Get the material value of a piece.
-        
-        Args:
-            piece: A chess piece, or None for empty squares.
-            
-        Returns:
-            The material value (positive for white, negative for black).
-        """
-        if piece is None:
-            return 0.0
-        
-        value = self.PIECE_VALUES[piece.piece_type]
-        return value if piece.color == chess.WHITE else -value
-    
-    def encode_board_squares(self, board: chess.Board) -> list[int]:
-        """Encode all 64 squares of a board.
-        
-        Args:
-            board: A chess.Board object.
-            
-        Returns:
-            A list of 64 integer indices, in square order (a1, b1, ..., h8).
-        """
-        return [self.encode(board.piece_at(sq)) for sq in chess.SQUARES]
-    
-    def get_piece_symbol(self, index: int) -> str:
-        """Get the FEN symbol for a piece index.
-        
-        Args:
-            index: An integer piece index.
-            
-        Returns:
-            The FEN symbol (e.g., 'K', 'q', '.') for the piece.
-        """
-        piece = self.decode(index)
-        if piece is None:
-            return '.'
-        return piece.symbol()
-    
-    @staticmethod
-    def from_symbol(symbol: str) -> Optional[chess.Piece]:
-        """Create a piece from its FEN symbol.
-        
-        Args:
-            symbol: A FEN piece symbol (e.g., 'K', 'q', '.').
-            
-        Returns:
-            A chess.Piece object, or None for empty/invalid symbols.
-        """
-        if symbol == '.' or symbol == ' ':
-            return None
-        try:
-            return chess.Piece.from_symbol(symbol)
-        except ValueError:
-            return None
+    return values.get(piece, 0.0)
+
+
+def is_white_piece(piece: Optional[str]) -> bool:
+    """Check if piece is white."""
+    if piece is None:
+        return False
+    return piece.isupper()
+
+
+def is_black_piece(piece: Optional[str]) -> bool:
+    """Check if piece is black."""
+    if piece is None:
+        return False
+    return piece.islower()
