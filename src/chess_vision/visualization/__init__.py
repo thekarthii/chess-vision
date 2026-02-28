@@ -1,10 +1,28 @@
-"""Visualization module for chess-vision.
+"""Visualization tools for chess model interpretability.
 
-Provides heatmap generation, attention visualization,
-and neural network activation exploration tools.
+This package provides modules for generating visual representations
+of neural network predictions and internal states, including heatmaps
+and attention pattern visualizations.
+
+Modules:
+    heatmap: Generate influence and positional heatmaps.
+    attention: Visualize transformer attention patterns.
 """
 
-from .heatmap import HeatmapGenerator
-from .attention import AttentionVisualizer
+from chess_vision.visualization.heatmap import (
+    HeatmapGenerator,
+    create_positional_heatmap,
+)
+from chess_vision.visualization.attention import (
+    AttentionVisualizer,
+    AttentionWeights,
+    extract_attention_patterns,
+)
 
-__all__ = ["HeatmapGenerator", "AttentionVisualizer"]
+__all__ = [
+    "HeatmapGenerator",
+    "create_positional_heatmap",
+    "AttentionVisualizer",
+    "AttentionWeights",
+    "extract_attention_patterns",
+]
