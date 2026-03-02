@@ -1,224 +1,212 @@
-"""Board to tensor conversion utilities.
+"""Board conversion utilities for chess-vision.
 
-This module handles the conversion between chess board representations
-and tensor formats suitable for neural network input.
+This module provides utilities for converting between different
+chess board representations including FEN strings, tensor formats,
+and visualization-ready formats.
 """
 
-import torch
+from typing import List, Optional, Tuple, Union
+
 import numpy as np
-from typing import Optional, Tuple, Dict
+import torch
 import chess
 
-from .piece_encoder import PieceEncoder
 from .tensor_encoder import TensorEncoder
+from .piece_encoder import PieceEncoder
 
 
 class BoardConverter:
-    """Converts chess boards to neural network input tensors.
+    """Converts between different chess board representations.
     
-    Handles the complete pipeline from chess.Board to properly
-    formatted tensors including piece positions, attack maps,
-    and auxiliary features.
+    Provides a unified interface for converting chess positions between
+    FEN strings, python-chess Board objects, tensor representations,
+    and numpy arrays.
+    
+    Attributes:
+        tensor_encoder: The TensorEncoder instance used for tensor conversion.
+        piece_encoder: The PieceEncoder instance used for piece encoding.
+    
+    Example:
+        >>> converter = BoardConverter(device='cuda')
+        >>> tensor = converter.fen_to_tensor('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1')
+        >>> tensor.shape
+        torch.Size([14, 8, 8])
     """
-    
-    # Channel indices for the tensor representation
-    PIECE_CHANNELS = 12  # 6 piece types x 2 colors
-    ATTACK_CHANNELS = 2  # White and black attack maps
-    SPECIAL_CHANNELS = 4  # Castling rights, en passant, etc.
     
     def __init__(
         self,
-        include_attack_maps: bool = True,
-        include_move_count: bool = True,
-        device: Optional[torch.device] = None
-    ):
+        device: Union[str, torch.device] = 'cpu',
+        dtype: torch.dtype = torch.float32,
+        include_extras: bool = True
+    ) -> None:
         """Initialize the board converter.
         
         Args:
-            include_attack_maps: Whether to include attack/defense maps
-            include_move_count: Whether to include move count channel
-            device: Target device for tensors
+            device: The torch device for tensor placement.
+            dtype: The data type for tensor values.
+            include_extras: Whether to include extra channels in tensor output.
         """
-        self.include_attack_maps = include_attack_maps
-        self.include_move_count = include_move_count
-        self.device = device or torch.device('cpu')
+        self.tensor_encoder = TensorEncoder(
+            device=device,
+            dtype=dtype,
+            include_extras=include_extras
+        )
+        self.piece_encoder = PieceEncoder(normalize_values=True)
+        self.device = torch.device(device)
+        self.dtype = dtype
+    
+    def fen_to_tensor(self, fen: str) -> torch.Tensor:
+        """Convert a FEN string to tensor representation.
         
-        self.piece_encoder = PieceEncoder()
-        self.tensor_encoder = TensorEncoder()
+        Args:
+            fen: A FEN string representing a chess position.
+            
+        Returns:
+            A tensor of shape (num_channels, 8, 8).
+            
+        Raises:
+            ValueError: If the FEN string is invalid.
+        """
+        try:
+            board = chess.Board(fen)
+        except ValueError as e:
+            raise ValueError(f"Invalid FEN string: {fen}") from e
         
-        # Calculate total channels
-        self.num_channels = self.PIECE_CHANNELS + self.SPECIAL_CHANNELS
-        if include_attack_maps:
-            self.num_channels += self.ATTACK_CHANNELS
-        if include_move_count:
-            self.num_channels += 1
+        return self.tensor_encoder.encode(board)
+    
+    def tensor_to_fen(self, tensor: torch.Tensor) -> str:
+        """Convert a tensor representation back to FEN.
+        
+        Args:
+            tensor: A tensor of shape (num_channels, 8, 8).
+            
+        Returns:
+            A FEN string representing the position.
+            
+        Note:
+            This is a lossy conversion - move history and some state
+            information may not be preserved.
+        """
+        board = self.tensor_encoder.decode(tensor)
+        return board.fen()
     
     def board_to_tensor(self, board: chess.Board) -> torch.Tensor:
-        """Convert a chess board to a tensor representation.
+        """Convert a chess.Board to tensor representation.
         
         Args:
-            board: The chess board to convert
+            board: A python-chess Board object.
             
         Returns:
-            Tensor of shape (num_channels, 8, 8)
+            A tensor of shape (num_channels, 8, 8).
         """
-        channels = []
-        
-        # Piece position channels (12 channels)
-        piece_channels = self._encode_pieces(board)
-        channels.append(piece_channels)
-        
-        # Attack map channels (2 channels)
-        if self.include_attack_maps:
-            attack_channels = self._encode_attacks(board)
-            channels.append(attack_channels)
-        
-        # Special state channels (4 channels)
-        special_channels = self._encode_special_state(board)
-        channels.append(special_channels)
-        
-        # Move count channel (1 channel)
-        if self.include_move_count:
-            move_channel = self._encode_move_count(board)
-            channels.append(move_channel)
-        
-        # Concatenate all channels
-        tensor = torch.cat(channels, dim=0)
-        
-        return tensor.to(self.device)
+        return self.tensor_encoder.encode(board)
     
-    def _encode_pieces(self, board: chess.Board) -> torch.Tensor:
-        """Encode piece positions into channels.
+    def tensor_to_board(self, tensor: torch.Tensor) -> chess.Board:
+        """Convert a tensor back to a chess.Board.
         
+        Args:
+            tensor: A tensor of shape (num_channels, 8, 8).
+            
         Returns:
-            Tensor of shape (12, 8, 8)
+            A chess.Board object.
         """
-        channels = torch.zeros(12, 8, 8)
-        
-        piece_order = [
-            (chess.PAWN, chess.WHITE),
-            (chess.KNIGHT, chess.WHITE),
-            (chess.BISHOP, chess.WHITE),
-            (chess.ROOK, chess.WHITE),
-            (chess.QUEEN, chess.WHITE),
-            (chess.KING, chess.WHITE),
-            (chess.PAWN, chess.BLACK),
-            (chess.KNIGHT, chess.BLACK),
-            (chess.BISHOP, chess.BLACK),
-            (chess.ROOK, chess.BLACK),
-            (chess.QUEEN, chess.BLACK),
-            (chess.KING, chess.BLACK),
-        ]
-        
-        for channel_idx, (piece_type, color) in enumerate(piece_order):
-            for square in board.pieces(piece_type, color):
-                row = square // 8
-                col = square % 8
-                channels[channel_idx, row, col] = 1.0
-        
-        return channels
+        return self.tensor_encoder.decode(tensor)
     
-    def _encode_attacks(self, board: chess.Board) -> torch.Tensor:
-        """Encode attack maps for both colors.
+    def board_to_numpy(self, board: chess.Board) -> np.ndarray:
+        """Convert a chess.Board to a numpy array.
         
+        Args:
+            board: A python-chess Board object.
+            
         Returns:
-            Tensor of shape (2, 8, 8)
+            A numpy array of shape (num_channels, 8, 8).
         """
-        channels = torch.zeros(2, 8, 8)
+        tensor = self.tensor_encoder.encode(board)
+        return tensor.cpu().numpy()
+    
+    def numpy_to_board(self, array: np.ndarray) -> chess.Board:
+        """Convert a numpy array back to a chess.Board.
+        
+        Args:
+            array: A numpy array of shape (num_channels, 8, 8).
+            
+        Returns:
+            A chess.Board object.
+        """
+        tensor = torch.from_numpy(array).to(self.device)
+        return self.tensor_encoder.decode(tensor)
+    
+    def board_to_value_grid(
+        self,
+        board: chess.Board,
+        normalize: bool = True
+    ) -> np.ndarray:
+        """Convert a board to a grid of piece values.
+        
+        Creates an 8x8 grid where each cell contains the signed value
+        of the piece on that square (positive for white, negative for black).
+        
+        Args:
+            board: A python-chess Board object.
+            normalize: If True, normalize values to [-1, 1] range.
+            
+        Returns:
+            A numpy array of shape (8, 8) with piece values.
+        """
+        encoder = PieceEncoder(normalize_values=normalize)
+        grid = np.zeros((8, 8), dtype=np.float32)
         
         for square in chess.SQUARES:
+            piece = board.piece_at(square)
             row = square // 8
             col = square % 8
-            
-            # White attacks
-            white_attackers = len(board.attackers(chess.WHITE, square))
-            channels[0, row, col] = min(white_attackers / 4.0, 1.0)
-            
-            # Black attacks
-            black_attackers = len(board.attackers(chess.BLACK, square))
-            channels[1, row, col] = min(black_attackers / 4.0, 1.0)
+            grid[row, col] = encoder.to_signed_value(piece)
         
-        return channels
+        return grid
     
-    def _encode_special_state(self, board: chess.Board) -> torch.Tensor:
-        """Encode special board state (castling, en passant, turn).
-        
-        Returns:
-            Tensor of shape (4, 8, 8)
-        """
-        channels = torch.zeros(4, 8, 8)
-        
-        # Castling rights encoded as full planes
-        if board.has_kingside_castling_rights(chess.WHITE):
-            channels[0, :, :] = 1.0
-        if board.has_queenside_castling_rights(chess.WHITE):
-            channels[1, :, :] = 1.0
-        if board.has_kingside_castling_rights(chess.BLACK):
-            channels[0, :, :] += 0.5
-        if board.has_queenside_castling_rights(chess.BLACK):
-            channels[1, :, :] += 0.5
-        
-        # En passant square
-        if board.ep_square is not None:
-            row = board.ep_square // 8
-            col = board.ep_square % 8
-            channels[2, row, col] = 1.0
-        
-        # Side to move
-        if board.turn == chess.WHITE:
-            channels[3, :, :] = 1.0
-        
-        return channels
-    
-    def _encode_move_count(self, board: chess.Board) -> torch.Tensor:
-        """Encode move count as normalized channel.
-        
-        Returns:
-            Tensor of shape (1, 8, 8)
-        """
-        channel = torch.zeros(1, 8, 8)
-        
-        # Normalize move count (assuming most games < 200 moves)
-        normalized_count = min(board.fullmove_number / 100.0, 1.0)
-        channel[0, :, :] = normalized_count
-        
-        return channel
-    
-    def batch_convert(
-        self,
-        boards: list
-    ) -> torch.Tensor:
-        """Convert multiple boards to a batched tensor.
+    def batch_fen_to_tensor(self, fens: List[str]) -> torch.Tensor:
+        """Convert multiple FEN strings to a batched tensor.
         
         Args:
-            boards: List of chess.Board objects
+            fens: List of FEN strings.
             
         Returns:
-            Tensor of shape (batch_size, num_channels, 8, 8)
+            A tensor of shape (batch_size, num_channels, 8, 8).
         """
-        tensors = [self.board_to_tensor(board) for board in boards]
-        return torch.stack(tensors, dim=0)
+        boards = [chess.Board(fen) for fen in fens]
+        return self.tensor_encoder.encode_batch(boards)
     
-    def get_channel_info(self) -> Dict[str, Tuple[int, int]]:
-        """Get information about channel layout.
+    def get_piece_positions(
+        self,
+        board: chess.Board,
+        piece_type: Optional[chess.PieceType] = None,
+        color: Optional[chess.Color] = None
+    ) -> List[Tuple[int, int]]:
+        """Get positions of pieces matching the given criteria.
         
+        Args:
+            board: A python-chess Board object.
+            piece_type: Filter by piece type, or None for all types.
+            color: Filter by color, or None for both colors.
+            
         Returns:
-            Dict mapping channel names to (start_idx, end_idx) tuples
+            List of (row, col) tuples for matching pieces.
         """
-        info = {}
-        idx = 0
+        positions: List[Tuple[int, int]] = []
         
-        info['pieces'] = (idx, idx + self.PIECE_CHANNELS)
-        idx += self.PIECE_CHANNELS
+        for square in chess.SQUARES:
+            piece = board.piece_at(square)
+            if piece is None:
+                continue
+            
+            if piece_type is not None and piece.piece_type != piece_type:
+                continue
+            
+            if color is not None and piece.color != color:
+                continue
+            
+            row = square // 8
+            col = square % 8
+            positions.append((row, col))
         
-        if self.include_attack_maps:
-            info['attacks'] = (idx, idx + self.ATTACK_CHANNELS)
-            idx += self.ATTACK_CHANNELS
-        
-        info['special'] = (idx, idx + self.SPECIAL_CHANNELS)
-        idx += self.SPECIAL_CHANNELS
-        
-        if self.include_move_count:
-            info['move_count'] = (idx, idx + 1)
-        
-        return info
+        return positions
