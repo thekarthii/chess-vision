@@ -1,182 +1,214 @@
 """Opening book database and lookup functionality."""
 
 from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
 
 @dataclass
 class OpeningLine:
-    """Represents a theoretical opening line."""
+    """Represents a chess opening line."""
     eco_code: str
     name: str
     moves: List[str]
-    variations: List[str] = field(default_factory=list)
-    frequency: float = 0.0  # How often played in master games
-    win_rate_white: float = 0.5
-    win_rate_black: float = 0.5
-    draw_rate: float = 0.0
-    
-    @property
-    def move_sequence(self) -> str:
-        """Return moves as a single string."""
-        return " ".join(self.moves)
-    
-    def matches_position(self, move_history: List[str]) -> bool:
-        """Check if move history matches this opening."""
-        if len(move_history) > len(self.moves):
-            return False
-        return self.moves[:len(move_history)] == move_history
+    win_rate_white: float
+    win_rate_black: float
+    draw_rate: float
+    frequency: int  # How often played in grandmaster games
 
 
 class OpeningBook:
-    """Database of chess openings with lookup capabilities."""
+    """Chess opening book with ECO classification."""
     
     def __init__(self, book_path: Optional[Path] = None):
         self.openings: Dict[str, OpeningLine] = {}
-        self.move_tree: Dict[str, List[str]] = {}  # Maps position hash to possible moves
+        self.position_map: Dict[str, List[str]] = {}  # FEN -> list of ECO codes
+        self.move_tree: Dict[str, Dict] = {}  # Nested dict for move sequences
         
         if book_path and book_path.exists():
             self.load_book(book_path)
         else:
-            self._initialize_common_openings()
+            self._initialize_default_openings()
     
-    def _initialize_common_openings(self):
-        """Initialize with common chess openings."""
-        common_openings = [
+    def _initialize_default_openings(self) -> None:
+        """Initialize with common opening lines."""
+        default_openings = [
             OpeningLine(
                 eco_code="C50",
                 name="Italian Game",
                 moves=["e4", "e5", "Nf3", "Nc6", "Bc4"],
-                frequency=0.08,
                 win_rate_white=0.38,
                 win_rate_black=0.28,
-                draw_rate=0.34
-            ),
-            OpeningLine(
-                eco_code="C60",
-                name="Ruy Lopez",
-                moves=["e4", "e5", "Nf3", "Nc6", "Bb5"],
-                frequency=0.12,
-                win_rate_white=0.36,
-                win_rate_black=0.26,
-                draw_rate=0.38
+                draw_rate=0.34,
+                frequency=125000
             ),
             OpeningLine(
                 eco_code="B20",
                 name="Sicilian Defense",
                 moves=["e4", "c5"],
-                variations=["Najdorf", "Dragon", "Scheveningen"],
-                frequency=0.17,
                 win_rate_white=0.35,
-                win_rate_black=0.30,
-                draw_rate=0.35
+                win_rate_black=0.32,
+                draw_rate=0.33,
+                frequency=450000
             ),
             OpeningLine(
-                eco_code="D00",
-                name="Queen's Pawn Game",
-                moves=["d4", "d5"],
-                frequency=0.10,
-                win_rate_white=0.37,
-                win_rate_black=0.27,
-                draw_rate=0.36
-            ),
-            OpeningLine(
-                eco_code="E00",
-                name="Queen's Pawn Game: Indian Defense",
-                moves=["d4", "Nf6"],
-                frequency=0.15,
-                win_rate_white=0.35,
-                win_rate_black=0.28,
-                draw_rate=0.37
-            ),
-            OpeningLine(
-                eco_code="A00",
-                name="King's Fianchetto Opening",
-                moves=["g3"],
-                frequency=0.02,
-                win_rate_white=0.35,
-                win_rate_black=0.30,
-                draw_rate=0.35
-            ),
-            OpeningLine(
-                eco_code="C00",
-                name="French Defense",
-                moves=["e4", "e6"],
-                frequency=0.06,
+                eco_code="D30",
+                name="Queen's Gambit Declined",
+                moves=["d4", "d5", "c4", "e6"],
                 win_rate_white=0.36,
-                win_rate_black=0.28,
-                draw_rate=0.36
+                win_rate_black=0.27,
+                draw_rate=0.37,
+                frequency=180000
             ),
             OpeningLine(
-                eco_code="B00",
-                name="Caro-Kann Defense",
-                moves=["e4", "c6"],
-                frequency=0.05,
-                win_rate_white=0.35,
-                win_rate_black=0.27,
-                draw_rate=0.38
+                eco_code="C65",
+                name="Ruy Lopez, Berlin Defense",
+                moves=["e4", "e5", "Nf3", "Nc6", "Bb5", "Nf6"],
+                win_rate_white=0.33,
+                win_rate_black=0.25,
+                draw_rate=0.42,
+                frequency=95000
+            ),
+            OpeningLine(
+                eco_code="E20",
+                name="Nimzo-Indian Defense",
+                moves=["d4", "Nf6", "c4", "e6", "Nc3", "Bb4"],
+                win_rate_white=0.34,
+                win_rate_black=0.28,
+                draw_rate=0.38,
+                frequency=85000
             ),
         ]
         
-        for opening in common_openings:
+        for opening in default_openings:
             self.add_opening(opening)
     
-    def add_opening(self, opening: OpeningLine):
-        """Add an opening to the book."""
-        key = self._generate_key(opening.moves)
-        self.openings[key] = opening
-        self._update_move_tree(opening.moves)
+    def add_opening(self, opening: OpeningLine) -> None:
+        """Add an opening line to the book."""
+        self.openings[opening.eco_code] = opening
+        self._add_to_move_tree(opening)
     
-    def _generate_key(self, moves: List[str]) -> str:
-        """Generate a unique key for a move sequence."""
-        return "|".join(moves)
+    def _add_to_move_tree(self, opening: OpeningLine) -> None:
+        """Add opening moves to the search tree."""
+        current = self.move_tree
+        for move in opening.moves:
+            if move not in current:
+                current[move] = {}
+            current = current[move]
+        current["_eco"] = opening.eco_code
     
-    def _update_move_tree(self, moves: List[str]):
-        """Update the move tree with a sequence of moves."""
-        for i in range(len(moves)):
-            prefix = self._generate_key(moves[:i]) if i > 0 else "start"
-            if prefix not in self.move_tree:
-                self.move_tree[prefix] = []
-            if moves[i] not in self.move_tree[prefix]:
-                self.move_tree[prefix].append(moves[i])
-    
-    def lookup(self, move_history: List[str]) -> Optional[OpeningLine]:
-        """Look up the current opening based on move history."""
-        key = self._generate_key(move_history)
-        if key in self.openings:
-            return self.openings[key]
+    def lookup_moves(self, moves: List[str]) -> Optional[OpeningLine]:
+        """Look up opening by move sequence."""
+        current = self.move_tree
+        last_eco = None
         
-        # Check for partial matches (we're in an opening but not at a named position)
-        for opening_key, opening in self.openings.items():
-            if opening.matches_position(move_history):
-                return opening
+        for move in moves:
+            # Normalize move format before lookup
+            normalized_move = self._normalize_move(move)
+            
+            if normalized_move not in current:
+                # Try original move if normalized doesn't match
+                if move not in current:
+                    break
+                normalized_move = move
+            
+            current = current[normalized_move]
+            if "_eco" in current:
+                last_eco = current["_eco"]
         
+        if last_eco:
+            return self.openings.get(last_eco)
         return None
     
-    def get_book_moves(self, move_history: List[str]) -> List[Tuple[str, float]]:
-        """Get theoretical moves for the current position with their frequencies."""
-        prefix = self._generate_key(move_history) if move_history else "start"
+    def _normalize_move(self, move: str) -> str:
+        """Normalize move notation for consistent lookup."""
+        # Remove check/checkmate symbols
+        move = move.rstrip('+#')
+        # Remove capture notation variants (handle both 'x' and ':')
+        move = move.replace(':', 'x')
+        # Handle castling notation variants
+        if move in ('0-0', 'O-O', 'o-o'):
+            return 'O-O'
+        if move in ('0-0-0', 'O-O-O', 'o-o-o'):
+            return 'O-O-O'
+        return move
+    
+    def get_eco_code(self, moves: List[str]) -> Optional[str]:
+        """Get ECO code for a move sequence."""
+        opening = self.lookup_moves(moves)
+        return opening.eco_code if opening else None
+    
+    def get_candidate_moves(self, moves: List[str]) -> List[Tuple[str, float]]:
+        """Get theoretical candidate moves from current position.
         
-        if prefix not in self.move_tree:
-            return []
+        Returns list of (move, frequency_score) tuples.
+        """
+        current = self.move_tree
         
-        moves = self.move_tree[prefix]
-        # Return moves with estimated frequencies (simplified)
-        return [(move, 1.0 / len(moves)) for move in moves]
+        for move in moves:
+            normalized_move = self._normalize_move(move)
+            if normalized_move not in current:
+                if move not in current:
+                    return []
+                normalized_move = move
+            current = current[normalized_move]
+        
+        candidates = []
+        for key, subtree in current.items():
+            if key.startswith("_"):
+                continue
+            # Calculate score based on subtree depth and connected openings
+            score = self._calculate_move_score(subtree)
+            candidates.append((key, score))
+        
+        return sorted(candidates, key=lambda x: -x[1])
     
-    def is_in_book(self, move_history: List[str]) -> bool:
-        """Check if the current position is still in theoretical opening book."""
-        return self.lookup(move_history) is not None or self._has_book_continuation(move_history)
+    def _calculate_move_score(self, subtree: Dict) -> float:
+        """Calculate importance score for a move subtree."""
+        if not subtree:
+            return 0.0
+        
+        score = 0.0
+        eco_codes = self._collect_eco_codes(subtree)
+        
+        for eco in eco_codes:
+            if eco in self.openings:
+                opening = self.openings[eco]
+                score += opening.frequency / 10000  # Normalize
+        
+        return min(score, 1.0)
     
-    def _has_book_continuation(self, move_history: List[str]) -> bool:
-        """Check if there are book moves from this position."""
-        prefix = self._generate_key(move_history) if move_history else "start"
-        return prefix in self.move_tree
+    def _collect_eco_codes(self, subtree: Dict) -> List[str]:
+        """Recursively collect all ECO codes in a subtree."""
+        codes = []
+        if "_eco" in subtree:
+            codes.append(subtree["_eco"])
+        
+        for key, value in subtree.items():
+            if key.startswith("_"):
+                continue
+            if isinstance(value, dict):
+                codes.extend(self._collect_eco_codes(value))
+        
+        return codes
     
-    def load_book(self, path: Path):
-        """Load opening book from a JSON file."""
+    def is_in_book(self, moves: List[str]) -> bool:
+        """Check if move sequence is in the opening book."""
+        current = self.move_tree
+        
+        for move in moves:
+            normalized_move = self._normalize_move(move)
+            if normalized_move not in current:
+                if move not in current:
+                    return False
+                normalized_move = move
+            current = current[normalized_move]
+        
+        return True
+    
+    def load_book(self, path: Path) -> None:
+        """Load opening book from JSON file."""
         with open(path, 'r') as f:
             data = json.load(f)
         
@@ -185,27 +217,25 @@ class OpeningBook:
                 eco_code=entry['eco_code'],
                 name=entry['name'],
                 moves=entry['moves'],
-                variations=entry.get('variations', []),
-                frequency=entry.get('frequency', 0.0),
-                win_rate_white=entry.get('win_rate_white', 0.5),
-                win_rate_black=entry.get('win_rate_black', 0.5),
-                draw_rate=entry.get('draw_rate', 0.0)
+                win_rate_white=entry.get('win_rate_white', 0.33),
+                win_rate_black=entry.get('win_rate_black', 0.33),
+                draw_rate=entry.get('draw_rate', 0.34),
+                frequency=entry.get('frequency', 1000)
             )
             self.add_opening(opening)
     
-    def save_book(self, path: Path):
-        """Save opening book to a JSON file."""
+    def save_book(self, path: Path) -> None:
+        """Save opening book to JSON file."""
         data = {
             'openings': [
                 {
                     'eco_code': o.eco_code,
                     'name': o.name,
                     'moves': o.moves,
-                    'variations': o.variations,
-                    'frequency': o.frequency,
                     'win_rate_white': o.win_rate_white,
                     'win_rate_black': o.win_rate_black,
-                    'draw_rate': o.draw_rate
+                    'draw_rate': o.draw_rate,
+                    'frequency': o.frequency
                 }
                 for o in self.openings.values()
             ]
